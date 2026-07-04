@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cmath>
 #include <numeric>
+#include <sstream>
 
 // ---------------------------------------------------------------------------
 // WAV writer (float32 PCM → 16-bit WAV)
@@ -372,20 +373,59 @@ static std::string resolve_model_path(
         };
     };
 
+    auto describe_candidates = [&](const std::vector<std::string>& paths) -> std::string {
+        std::ostringstream oss;
+        oss << "Searched paths:";
+        for (const auto& p : paths)
+            oss << "\n  - " << p;
+        oss << "\nSee docs/model-layout.md for the expected runtime model layout.";
+        return oss.str();
+    };
+
     if (!dtype_override.empty()) {
         auto suf = suffix_for(dtype_override);
-        auto path = try_resolve(candidates(suf));
+        auto paths = candidates(suf);
+        auto path = try_resolve(paths);
         if (!path.empty()) return path;
         throw std::runtime_error(
-            "Requested dtype '" + dtype_override + "', not found in " + model_dir);
+            "Requested dtype '" + dtype_override + "', not found for '" +
+            basename + "' in " + model_dir + "\n" + describe_candidates(paths));
     }
 
     static const char* suffixes[] = {"int8-w8a8", "int8-w8a16", "fp16", "bf16", ""};
+    std::vector<std::string> searched;
     for (const char* suf : suffixes) {
-        auto path = try_resolve(candidates(suf));
+        auto paths = candidates(suf);
+        searched.insert(searched.end(), paths.begin(), paths.end());
+        auto path = try_resolve(paths);
         if (!path.empty()) return path;
     }
-    return model_dir + "/" + basename + "_fp16.bin";
+    throw std::runtime_error(
+        "Could not find required model file '" + basename + ".bin' in " +
+        model_dir + "\n" + describe_candidates(searched));
+}
+
+static void require_existing_file(const std::string& path, const std::string& label) {
+    if (std::filesystem::exists(path))
+        return;
+
+    throw std::runtime_error(
+        "Missing required " + label + ": " + path +
+        "\nSee docs/model-layout.md for setup details.");
+}
+
+static void require_tokenizer_assets(const std::string& model_dir) {
+    const auto json_path = model_dir + "/tokenizer.json";
+    const auto spm_path = model_dir + "/tokenizer.model";
+    if (std::filesystem::exists(json_path) || std::filesystem::exists(spm_path))
+        return;
+
+    throw std::runtime_error(
+        "Missing tokenizer in " + model_dir +
+        "\nExpected one of:"
+        "\n  - " + json_path +
+        "\n  - " + spm_path +
+        "\nSee docs/model-layout.md for setup details.");
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +518,7 @@ static int run_main(int argc, char* argv[]) {
         std::filesystem::create_directories(output_parent);
 
     if (tokenize_only) {
+        require_tokenizer_assets(model_dir);
         auto tokenizer = std::make_unique<fish::Tokenizer>();
         if (!tokenizer->load(model_dir))
             throw std::runtime_error("Failed to load tokenizer");
@@ -506,6 +547,7 @@ static int run_main(int argc, char* argv[]) {
     // DualAR model
     // -----------------------------------------------------------------------
     spdlog::info("Loading DualAR config …");
+    require_existing_file(model_dir + "/dual_ar_config.json", "DualAR config");
     auto dual_ar_cfg = fish::DualARConfig::from_json(model_dir + "/dual_ar_config.json");
     spdlog::info("  text: layers={} dim={} n_head={} n_kv_head={} vocab={}",
                  dual_ar_cfg.n_layer, dual_ar_cfg.dim,
@@ -530,6 +572,7 @@ static int run_main(int argc, char* argv[]) {
     // DAC model
     // -----------------------------------------------------------------------
     spdlog::info("Loading DAC config …");
+    require_existing_file(model_dir + "/dac_config.json", "DAC config");
     auto dac_cfg = fish::DACConfig::from_json(model_dir + "/dac_config.json");
 
     fish::ModelLoader dac_loader;
@@ -617,6 +660,7 @@ static int run_main(int argc, char* argv[]) {
     // Tokenizer
     // -----------------------------------------------------------------------
     spdlog::info("Loading tokenizer …");
+    require_tokenizer_assets(model_dir);
     auto tokenizer = std::make_unique<fish::Tokenizer>();
     if (!tokenizer->load(model_dir))
         throw std::runtime_error("Failed to load tokenizer");

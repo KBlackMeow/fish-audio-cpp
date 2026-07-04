@@ -1,5 +1,7 @@
 # fish-audio-cpp
 
+Model setup note: see `docs/model-layout.md` for the current non-symlink layout and Git-safe model handling.
+
 纯 C++/CUDA 实现的 Fish Audio S2 Pro TTS 推理引擎。支持 CLI 和 HTTP Server，支持参考音频（voice cloning）。
 
 **支持平台：Linux / Windows（CUDA 12.4+）**
