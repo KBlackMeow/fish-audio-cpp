@@ -52,10 +52,13 @@ public:
     void decode_step(const __half* input_embed, int batch_size, int seq_len,
                      __half* k_cache, __half* v_cache,
                      const int32_t* block_table, const int32_t* seq_lens,
-                     __half* output_embed, __half* fast_hidden);
+                     __half* output_embed, __half* fast_hidden,
+                     const int32_t* host_block_table = nullptr);
 
     void get_logits(const __half* hidden_state, __half* logits, int batch_size);
-
+    bool supports_compact_semantic_logits() const { return !use_int8_; }
+    void get_compact_semantic_logits(const __half* hidden_state,
+                                     __half* logits, int batch_size);
     // Embedding lookup for a token (uses GPU-side embedding table)
     void embed_tokens(const int32_t* tokens, __half* embeddings, int n_tokens);
     // Fast embedding lookup (audio_decoder.embeddings for codebook hidden state)

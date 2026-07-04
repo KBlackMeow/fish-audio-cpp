@@ -37,6 +37,7 @@ struct TTSProfiling {
     int streamed_dac_calls = 0;
     int streamed_audio_chunks = 0;
     bool ref_cache_hit = false;
+    bool cancelled = false;
 };
 
 struct TTSOutput {
@@ -51,9 +52,39 @@ struct TTSOutput {
 struct StreamCallback {
     // Called once per AR decode step. current is 0-indexed step number.
     std::function<void(int current, int total)> on_progress;
-    // Called for each audio chunk after DAC decode completes.
-    // Chunks are ~50ms (2205 samples at 44.1kHz).
+    // Called while generation is still running for each stable incremental
+    // DAC window (currently about 0.74 seconds at 44.1 kHz).
     std::function<void(const float* samples, int count)> on_audio_chunk;
+    // Return true to stop generation early (for example after client disconnect).
+    std::function<bool()> should_cancel;
+};
+
+struct ChunkedStreamingRequest {
+    std::string target_text;
+    int max_new_tokens = 512;
+    float temperature = 0.7f;
+    float top_p = 0.9f;
+    float repetition_penalty = 1.1f;
+    int top_k = 30;
+    int seed = 42;
+    int chunk_length = 0;
+    int history_frames = 96;
+    bool has_reference = false;
+    std::string ref_text;
+    const float* ref_audio = nullptr;
+    int ref_num_samples = 0;
+};
+
+struct PromptChunkInput {
+    std::string text_chunk;
+    std::string prev_chunk_text;
+    bool has_reference = false;
+    std::string ref_text;
+    const std::vector<int32_t>* ref_codes = nullptr;
+    int ref_code_len = 0;
+    const std::vector<int32_t>* prev_chunk_codes = nullptr;
+    int prev_chunk_frames = 0;
+    int history_frames = 96;
 };
 
 class InferencePipeline {
@@ -80,7 +111,8 @@ public:
         float temperature = 0.7f,
         float top_p = 0.9f,
         int top_k = 30,
-        int seed = 42
+        int seed = 42,
+        float repetition_penalty = 1.1f
     );
 
     // Run TTS inference with a pre-built prompt file (supports reference audio).
@@ -103,6 +135,7 @@ public:
         const std::string& text,
         int max_new_tokens,
         float temperature, float top_p, int top_k, int seed,
+        float repetition_penalty,
         StreamCallback callback
     );
 
@@ -114,6 +147,7 @@ public:
         const std::string& ref_text,
         const std::string& target_text,
         int max_new_tokens, float temperature, float top_p, int top_k, int seed,
+        float repetition_penalty = 1.1f,
         int chunk_length = 0,
         int history_frames = 96
     );
@@ -124,6 +158,7 @@ public:
         const std::string& ref_text,
         const std::string& target_text,
         int max_new_tokens, float temperature, float top_p, int top_k, int seed,
+        float repetition_penalty,
         int chunk_length,
         int history_frames,
         StreamCallback callback
@@ -133,6 +168,24 @@ public:
     int sample_rate() const;
 
 private:
+    struct RefCodeCacheEntry {
+        std::vector<int32_t> codes;
+        int code_len = 0;
+    };
+    TTSOutput run_chunked_streaming(
+        const ChunkedStreamingRequest& req,
+        StreamCallback callback
+    );
+    RefCodeCacheEntry get_or_encode_ref_codes(
+        const float* ref_audio,
+        int ref_num_samples,
+        TTSProfiling* profiling
+    );
+    std::vector<int32_t> build_chunk_prompt_tensor(
+        const PromptChunkInput& input,
+        int num_codebooks,
+        int* prompt_len_out = nullptr
+    );
     std::vector<int32_t> build_ref_prompt(
         const int32_t* codes, int num_codebooks, int code_len,
         const std::string& ref_text, const std::string& target_text,
@@ -147,12 +200,14 @@ private:
         float top_p,
         int top_k,
         int seed,
-        StreamCallback callback = {}
+        float repetition_penalty = 1.1f,
+        StreamCallback callback = {},
+        // Tail VQ codes (codebook-major) from the previous text chunk, used only
+        // to give the DAC decoder real left context for the first new frames of
+        // this chunk. Not re-emitted as audio.
+        const std::vector<int32_t>* dac_seed_codes = nullptr,
+        int dac_seed_frames = 0
     );
-    struct RefCodeCacheEntry {
-        std::vector<int32_t> codes;
-        int code_len = 0;
-    };
     std::unique_ptr<DualAREngine> dual_ar_;
     std::unique_ptr<DACEngine> dac_;
     std::unique_ptr<BlockManager> block_mgr_;

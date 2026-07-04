@@ -73,6 +73,115 @@ std::size_t hash_ref_audio(const float* samples, int count) {
     return hash;
 }
 
+void apply_repetition_penalty(std::vector<float>* logits,
+                              const std::vector<int32_t>& generated_semantics,
+                              int semantic_start,
+                              int semantic_end,
+                              int eos_id,
+                              float repetition_penalty) {
+    if (!logits || logits->empty()) return;
+    if (std::abs(repetition_penalty - 1.0f) < 1e-6f) return;
+
+    std::vector<char> seen(logits->size(), 0);
+    for (int32_t token : generated_semantics) {
+        int local_idx = -1;
+        if (token >= semantic_start && token <= semantic_end) {
+            local_idx = token - semantic_start;
+        } else if (token == eos_id) {
+            local_idx = static_cast<int>(logits->size()) - 1;
+        }
+        if (local_idx < 0 || local_idx >= static_cast<int>(logits->size()) || seen[local_idx]) {
+            continue;
+        }
+        seen[local_idx] = 1;
+        float& logit = (*logits)[local_idx];
+        if (logit < 0.0f) logit *= repetition_penalty;
+        else logit /= repetition_penalty;
+    }
+}
+
+int32_t sample_semantic_with_penalty(const std::vector<float>& raw_logits,
+                                     const std::vector<int32_t>& generated_semantics,
+                                     int semantic_start,
+                                     int semantic_size,
+                                     int eos_id,
+                                     float temperature,
+                                     float top_p,
+                                     int top_k,
+                                     uint64_t seed,
+                                     float repetition_penalty,
+                                     bool compact_logits) {
+    std::vector<float> logits;
+    logits.reserve(static_cast<std::size_t>(semantic_size) + 1);
+    if (compact_logits) {
+        logits = raw_logits;
+    } else {
+        for (int i = 0; i < semantic_size; ++i) {
+            logits.push_back(raw_logits[semantic_start + i]);
+        }
+        logits.push_back(raw_logits[eos_id]);
+    }
+
+    apply_repetition_penalty(&logits, generated_semantics, semantic_start,
+                             semantic_start + semantic_size - 1,
+                             eos_id, repetition_penalty);
+
+    const int sz = static_cast<int>(logits.size());
+    std::vector<int> sorted_idx(sz);
+    std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
+    std::sort(sorted_idx.begin(), sorted_idx.end(),
+              [&](int a, int b) { return logits[a] > logits[b]; });
+
+    std::vector<float> sorted_probs(sz);
+    float max_l = -1e30f;
+    for (int i = 0; i < sz; ++i) {
+        sorted_probs[i] = logits[sorted_idx[i]];
+        max_l = std::max(max_l, sorted_probs[i]);
+    }
+    float sum_e = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        sorted_probs[i] = std::exp(sorted_probs[i] - max_l);
+        sum_e += sorted_probs[i];
+    }
+    const float inv_sum = 1.0f / std::max(sum_e, 1e-20f);
+    for (float& value : sorted_probs) value *= inv_sum;
+
+    std::vector<char> to_remove(sz, 1);
+    const int actual_k = std::min(std::max(top_k, 1), sz);
+    float cumsum = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        cumsum += sorted_probs[i];
+        if (i >= actual_k || (i > 0 && cumsum > top_p)) break;
+        to_remove[sorted_idx[i]] = 0;
+    }
+
+    const float inv_temp = 1.0f / std::max(temperature, 1e-5f);
+    max_l = -1e30f;
+    for (int i = 0; i < sz; ++i) {
+        if (to_remove[i]) logits[i] = -1e30f;
+        else logits[i] *= inv_temp;
+        max_l = std::max(max_l, logits[i]);
+    }
+
+    sum_e = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        logits[i] = std::exp(logits[i] - max_l);
+        sum_e += logits[i];
+    }
+    const float inv_final_sum = 1.0f / std::max(sum_e, 1e-20f);
+    for (float& value : logits) value *= inv_final_sum;
+
+    std::mt19937_64 gen(seed);
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    const float r = dist(gen);
+    float acc = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        acc += logits[i];
+        if (r < acc) return i == sz - 1 ? eos_id : (semantic_start + i);
+    }
+    return semantic_start;
+}
+
 std::size_t utf8_prefix_len(std::string_view text, std::size_t max_bytes) {
     if (text.size() <= max_bytes) return text.size();
     std::size_t cut = max_bytes;
@@ -96,7 +205,10 @@ bool starts_with_speaker_tag(std::string_view text, std::size_t pos) {
 }
 
 bool is_utf8_punctuation_at(std::string_view text, std::size_t pos, std::size_t* punct_len) {
-    static const char* kPuncts[] = {"。", "！", "？"};
+    // Byte escapes avoid source-codepage damage on Windows builds.
+    static const char* kPuncts[] = {
+        "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F"
+    };
     for (const char* punct : kPuncts) {
         const std::size_t len = std::char_traits<char>::length(punct);
         if (pos + len <= text.size() && text.substr(pos, len) == punct) {
@@ -158,17 +270,66 @@ std::vector<std::string> split_text_units(const std::string& text) {
 }
 
 std::vector<std::string> split_text_chunks(const std::string& text, int chunk_length) {
-    // chunk_length <= 0:  no chunking — return full text as single chunk
-    // chunk_length >  0:  split by sentence boundaries
+    // chunk_length is measured in Unicode code points. Prefer sentence
+    // boundaries and hard-split only sentences longer than the target.
     if (chunk_length <= 0) {
         return {text};
     }
 
     std::vector<std::string> units = split_text_units(text);
-    if (units.size() <= 1) {
-        return {text};
+    if (text.find("<|speaker:") != std::string::npos) {
+        return units;
     }
-    return units;
+
+    auto codepoint_count = [](std::string_view value) {
+        std::size_t count = 0;
+        for (unsigned char c : value) {
+            if ((c & 0xC0) != 0x80) ++count;
+        }
+        return count;
+    };
+    auto prefix_bytes_for_codepoints = [](std::string_view value, std::size_t wanted) {
+        std::size_t pos = 0;
+        std::size_t count = 0;
+        while (pos < value.size() && count < wanted) {
+            ++pos;
+            while (pos < value.size() &&
+                   (static_cast<unsigned char>(value[pos]) & 0xC0) == 0x80) {
+                ++pos;
+            }
+            ++count;
+        }
+        return pos;
+    };
+
+    std::vector<std::string> chunks;
+    std::string current;
+    std::size_t current_chars = 0;
+    const std::size_t target = static_cast<std::size_t>(chunk_length);
+    for (const std::string& unit : units) {
+        std::string_view remaining(unit);
+        while (!remaining.empty()) {
+            const std::size_t remaining_chars = codepoint_count(remaining);
+            const std::size_t capacity = target - current_chars;
+            if (remaining_chars <= capacity) {
+                current.append(remaining.data(), remaining.size());
+                current_chars += remaining_chars;
+                remaining = {};
+                continue;
+            }
+            if (!current.empty()) {
+                chunks.push_back(std::move(current));
+                current.clear();
+                current_chars = 0;
+                continue;
+            }
+            const std::size_t bytes = prefix_bytes_for_codepoints(remaining, target);
+            chunks.emplace_back(remaining.substr(0, bytes));
+            remaining.remove_prefix(bytes);
+        }
+    }
+    if (!current.empty()) chunks.push_back(std::move(current));
+    return chunks.empty() ? std::vector<std::string>{text} : chunks;
 }
 
 void append_ids(std::vector<int32_t>& out, const std::vector<int>& ids) {
@@ -232,6 +393,29 @@ std::vector<int32_t> tail_code_frames(
     return trimmed;
 }
 
+void append_code_frames(
+    std::vector<int32_t>& dst,
+    int dst_frames,
+    const std::vector<int32_t>& src,
+    int src_frames,
+    int num_codebooks
+) {
+    if (src_frames <= 0 || src.empty()) return;
+    std::vector<int32_t> joined(
+        static_cast<std::size_t>(num_codebooks) * (dst_frames + src_frames));
+    for (int cb = 0; cb < num_codebooks; ++cb) {
+        auto out = joined.begin() + static_cast<std::size_t>(cb) *
+            (dst_frames + src_frames);
+        if (dst_frames > 0) {
+            const auto old = dst.begin() + static_cast<std::size_t>(cb) * dst_frames;
+            std::copy(old, old + dst_frames, out);
+        }
+        const auto added = src.begin() + static_cast<std::size_t>(cb) * src_frames;
+        std::copy(added, added + src_frames, out + dst_frames);
+    }
+    dst = std::move(joined);
+}
+
 // Simple audio decoder: one-shot DAC decode with pre-allocated GPU buffers.
 // Audio chunking for streaming is handled by the caller.
 class IncrementalAudioStreamer {
@@ -239,6 +423,7 @@ public:
     IncrementalAudioStreamer(DACEngine* dac, int num_codebooks, TTSProfiling* profiling)
         : dac_(dac), num_codebooks_(num_codebooks), profiling_(profiling) {
         samples_per_frame_ = dac_->config().hop_length() * 4;
+        crossfade_samples_ = std::max(1, dac_->config().sample_rate / 100);  // 10 ms
     }
 
     ~IncrementalAudioStreamer() {
@@ -259,7 +444,128 @@ public:
         return audio;
     }
 
+    // Append one generated DAC frame. Frames are decoded with left context and
+    // a small right look-ahead; only the stable centre of each window is sent.
+    void push_frame(
+        const std::vector<int32_t>& frame,
+        const std::function<void(const float*, int)>& callback,
+        const Clock::time_point& request_start
+    ) {
+        if (static_cast<int>(frame.size()) != num_codebooks_) return;
+        frame_major_codes_.insert(frame_major_codes_.end(), frame.begin(), frame.end());
+        emit_ready(false, callback, request_start);
+    }
+
+    void finish(
+        const std::function<void(const float*, int)>& callback,
+        const Clock::time_point& request_start
+    ) {
+        emit_ready(true, callback, request_start);
+        if (!pending_tail_.empty()) {
+            emit_chunk(pending_tail_.data(), static_cast<int>(pending_tail_.size()),
+                       callback, request_start);
+            pending_tail_.clear();
+        }
+    }
+
+    std::vector<float> take_audio() { return std::move(streamed_audio_); }
+
+    // Seed with tail VQ codes (codebook-major) from the previous chunk so the
+    // first decode window has real left context instead of starting cold.
+    // These frames are treated as already emitted and are never sent to the
+    // callback or appended to streamed_audio_.
+    void seed_history(const std::vector<int32_t>& history_codes_cb_major, int history_frames) {
+        if (history_frames <= 0) return;
+        frame_major_codes_.resize(static_cast<std::size_t>(history_frames) * num_codebooks_);
+        for (int cb = 0; cb < num_codebooks_; ++cb) {
+            for (int t = 0; t < history_frames; ++t) {
+                frame_major_codes_[static_cast<std::size_t>(t) * num_codebooks_ + cb] =
+                    history_codes_cb_major[static_cast<std::size_t>(cb) * history_frames + t];
+            }
+        }
+        emitted_frames_ = history_frames;
+    }
+
 private:
+    static constexpr int kEmitFrames = 24;
+    static constexpr int kLeftContextFrames = 8;
+    static constexpr int kRightContextFrames = 8;
+
+    void emit_chunk(
+        const float* samples,
+        int count,
+        const std::function<void(const float*, int)>& callback,
+        const Clock::time_point& request_start
+    ) {
+        if (count <= 0) return;
+        streamed_audio_.insert(streamed_audio_.end(), samples, samples + count);
+        if (callback) callback(samples, count);
+        if (profiling_) {
+            if (profiling_->first_audio_ms == 0.0)
+                profiling_->first_audio_ms = elapsed_ms(request_start);
+            profiling_->streamed_audio_chunks += 1;
+        }
+    }
+
+    void emit_ready(
+        bool flush,
+        const std::function<void(const float*, int)>& callback,
+        const Clock::time_point& request_start
+    ) {
+        const int total_frames = static_cast<int>(frame_major_codes_.size()) / num_codebooks_;
+        while (emitted_frames_ < total_frames) {
+            const int remaining = total_frames - emitted_frames_;
+            const int emit_frames = std::min(kEmitFrames, remaining);
+            if (!flush && remaining < kEmitFrames + kRightContextFrames) return;
+
+            const int window_start = std::max(0, emitted_frames_ - kLeftContextFrames);
+            const int window_end = flush
+                ? total_frames
+                : emitted_frames_ + emit_frames + kRightContextFrames;
+            const int window_frames = window_end - window_start;
+            std::vector<int32_t> window_codes(
+                static_cast<std::size_t>(num_codebooks_) * window_frames);
+            for (int cb = 0; cb < num_codebooks_; ++cb) {
+                for (int t = 0; t < window_frames; ++t) {
+                    window_codes[static_cast<std::size_t>(cb) * window_frames + t] =
+                        frame_major_codes_[static_cast<std::size_t>(window_start + t) * num_codebooks_ + cb];
+                }
+            }
+
+            std::vector<float> window_audio;
+            decode_window(window_codes.data(), window_frames, window_audio);
+            if (profiling_) profiling_->streamed_dac_calls += 1;
+
+            const int sample_offset = (emitted_frames_ - window_start) * samples_per_frame_;
+            const int wanted_samples = emit_frames * samples_per_frame_;
+            const int available_samples = std::max(
+                0, static_cast<int>(window_audio.size()) - sample_offset);
+            const int emit_samples = std::min(wanted_samples, available_samples);
+            if (emit_samples <= 0) return;
+
+            const float* samples = window_audio.data() + sample_offset;
+            std::vector<float> output;
+            if (!pending_tail_.empty()) {
+                const int overlap = std::min(
+                    static_cast<int>(pending_tail_.size()), sample_offset);
+                output.reserve(static_cast<std::size_t>(overlap + emit_samples));
+                const float* redecoded_tail = window_audio.data() + sample_offset - overlap;
+                for (int i = 0; i < overlap; ++i) {
+                    const float alpha = static_cast<float>(i + 1) / (overlap + 1);
+                    output.push_back(pending_tail_[pending_tail_.size() - overlap + i] * (1.0f - alpha)
+                                     + redecoded_tail[i] * alpha);
+                }
+            }
+
+            const int hold = std::min(crossfade_samples_, emit_samples);
+            const int immediate = emit_samples - hold;
+            output.insert(output.end(), samples, samples + immediate);
+            pending_tail_.assign(samples + immediate, samples + emit_samples);
+            emit_chunk(output.data(), static_cast<int>(output.size()), callback, request_start);
+            emitted_frames_ += emit_frames;
+        }
+    }
+
     void decode_window(const int32_t* codes, int frames, std::vector<float>& audio) {
         const int max_out = frames * samples_per_frame_ * 2;
         int audio_len = 0;
@@ -298,6 +604,11 @@ private:
     float* d_audio_ = nullptr;
     size_t d_codes_cap_ = 0;
     size_t d_audio_cap_ = 0;
+    std::vector<int32_t> frame_major_codes_;
+    std::vector<float> streamed_audio_;
+    std::vector<float> pending_tail_;
+    int emitted_frames_ = 0;
+    int crossfade_samples_ = 0;
 };
 
 }  // namespace
@@ -330,10 +641,21 @@ TTSOutput InferencePipeline::run(
     float temperature,
     float top_p,
     int top_k,
-    int seed
+    int seed,
+    float repetition_penalty
 ) {
-    StreamCallback noop;
-    return run_streaming(text, max_new_tokens, temperature, top_p, top_k, seed, noop);
+    ChunkedStreamingRequest req;
+    req.target_text = text;
+    req.max_new_tokens = max_new_tokens;
+    req.temperature = temperature;
+    req.top_p = top_p;
+    req.repetition_penalty = repetition_penalty;
+    req.top_k = top_k;
+    req.seed = seed;
+    req.chunk_length = 0;
+    req.history_frames = 0;
+    req.has_reference = false;
+    return run_chunked_streaming(req, {});
 }
 
 TTSOutput InferencePipeline::run_streaming(
@@ -343,8 +665,23 @@ TTSOutput InferencePipeline::run_streaming(
     float top_p,
     int top_k,
     int seed,
+    float repetition_penalty,
     StreamCallback callback
 ) {
+    ChunkedStreamingRequest req;
+    req.target_text = text;
+    req.max_new_tokens = max_new_tokens;
+    req.temperature = temperature;
+    req.top_p = top_p;
+    req.repetition_penalty = repetition_penalty;
+    req.top_k = top_k;
+    req.seed = seed;
+    req.chunk_length = 120;
+    req.history_frames = 0;
+    req.has_reference = false;
+    return run_chunked_streaming(req, callback);
+
+#if 0
     spdlog::info("InferencePipeline::run: text='{}' max_new={}", text, max_new_tokens);
     const auto total_start = Clock::now();
     TTSProfiling profiling;
@@ -432,6 +769,7 @@ TTSOutput InferencePipeline::run_streaming(
     // Step 6: Decode loop
     int im_end_id = tokenizer_->im_end_id();
     std::vector<int32_t> generated;
+    bool cancelled = false;
     IncrementalAudioStreamer audio_streamer(dac_.get(), num_codebooks, &profiling);
     int sem_start = dual_ar_->config().semantic_begin_id;  // 151678
     int sem_end   = dual_ar_->config().semantic_end_id;    // 155773
@@ -754,6 +1092,7 @@ TTSOutput InferencePipeline::run_streaming(
     audio_result.profiling = profiling;
     log_profiling_summary(audio_result.profiling);
     return audio_result;
+#endif
 }
 
 TTSOutput InferencePipeline::run_with_prompt_file(
@@ -797,7 +1136,7 @@ TTSOutput InferencePipeline::run_with_prompt_file(
     }
     spdlog::info("  Prompt file: num_codebooks={} prompt_len={}", file_num_cb, prompt_len);
     return run_with_prompt_tensor(
-        h_prompt, file_num_cb, prompt_len, max_new_tokens, temperature, top_p, top_k, seed);
+        h_prompt, file_num_cb, prompt_len, max_new_tokens, temperature, top_p, top_k, seed, 1.1f);
 }
 
 TTSOutput InferencePipeline::run_with_prompt_tensor(
@@ -809,7 +1148,10 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     float top_p,
     int top_k,
     int seed,
-    StreamCallback callback
+    float repetition_penalty,
+    StreamCallback callback,
+    const std::vector<int32_t>* dac_seed_codes,
+    int dac_seed_frames
 ) {
     const auto total_start = Clock::now();
     TTSProfiling profiling;
@@ -861,19 +1203,40 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
                       d_hidden, d_fast);
     profiling.prefill_ms = elapsed_ms(prefill_start);
 
+    if (debug_inference) {
+        std::vector<__half> h_hidden(dim);
+        CUDA_CHECK(cudaMemcpy(h_hidden.data(), d_hidden, dim * sizeof(__half),
+                              cudaMemcpyDeviceToHost));
+        double sum = 0.0, weighted = 0.0, l2 = 0.0;
+        for (int i = 0; i < dim; ++i) {
+            const float value = __half2float(h_hidden[i]);
+            sum += value;
+            weighted += value * static_cast<double>(i + 1);
+            l2 += static_cast<double>(value) * value;
+        }
+        spdlog::info("  Prefill hidden checksum: sum={:.6f} weighted={:.6f} l2={:.6f}",
+                     sum, weighted, l2);
+    }
+
     int eos_id    = dual_ar_->config().im_end_token_id;
     int sem_start = dual_ar_->config().semantic_begin_id;
     int sem_end   = dual_ar_->config().semantic_end_id;
     int sem_range = sem_end - sem_start + 1;
+    const bool compact_semantic_logits = dual_ar_->supports_compact_semantic_logits();
+    const int semantic_logits_size = compact_semantic_logits ? sem_range + 1 : vocab_size;
 
     std::vector<int32_t> generated;
+    bool cancelled = false;
     IncrementalAudioStreamer audio_streamer(dac_.get(), num_codebooks, &profiling);
+    if (dac_seed_codes && dac_seed_frames > 0) {
+        audio_streamer.seed_history(*dac_seed_codes, dac_seed_frames);
+    }
     __half* d_logits;
     int32_t* d_tokens;
     __half* d_codebook_logits;
     __half* d_embed;
     int32_t* d_codebook_tokens;
-    CUDA_CHECK(cudaMalloc(&d_logits,          vocab_size * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_logits,          semantic_logits_size * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_tokens,          2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_codebook_logits, dual_ar_->config().codebook_size * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_embed,           dim * sizeof(__half)));
@@ -881,6 +1244,9 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
 
     int32_t h_sample_token = 0;
     int32_t h_high_sample_token = 0;
+    std::vector<int32_t> generated_semantics;
+    std::vector<__half> h_semantic_logits_fp16;
+    std::vector<float> h_semantic_logits;
 
     auto sample_range = [&](int sz, int id_start, float temp, float tp, int tk, uint64_t rng) -> int32_t {
         const auto sample_start = Clock::now();
@@ -903,17 +1269,39 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
 
     auto sample_semantic = [&](float temp, float tp, int tk, uint64_t rng) -> int32_t {
         const auto sample_start = Clock::now();
-        kernels::sample_top_k_top_p_semantic_eos(
-            d_logits, d_tokens, 1, vocab_size, sem_start, sem_range, eos_id,
-            temp, tp, tk, rng, stream);
-        CUDA_CHECK(cudaMemcpy(&h_sample_token, d_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (std::abs(repetition_penalty - 1.0f) < 1e-6f) {
+            if (compact_semantic_logits) {
+                kernels::sample_top_k_top_p_semantic_eos_compact(
+                    d_logits, d_tokens, 1, sem_start, sem_range, eos_id,
+                    temp, tp, tk, rng, stream);
+            } else {
+                kernels::sample_top_k_top_p_semantic_eos(
+                    d_logits, d_tokens, 1, vocab_size, sem_start, sem_range, eos_id,
+                    temp, tp, tk, rng, stream);
+            }
+            CUDA_CHECK(cudaMemcpy(&h_sample_token, d_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        } else {
+            h_semantic_logits_fp16.resize(semantic_logits_size);
+            h_semantic_logits.resize(semantic_logits_size);
+            CUDA_CHECK(cudaMemcpy(h_semantic_logits_fp16.data(), d_logits,
+                                  semantic_logits_size * sizeof(__half), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < semantic_logits_size; ++i) {
+                h_semantic_logits[i] = __half2float(h_semantic_logits_fp16[i]);
+            }
+            h_sample_token = sample_semantic_with_penalty(
+                h_semantic_logits, generated_semantics, sem_start, sem_range, eos_id,
+                temp, tp, tk, rng, repetition_penalty, compact_semantic_logits);
+        }
         profiling.semantic_sample_ms += elapsed_ms(sample_start);
         return h_sample_token;
     };
 
     {
         const auto logits_start = Clock::now();
-        dual_ar_->get_logits(d_hidden, d_logits, 1);
+        if (compact_semantic_logits)
+            dual_ar_->get_compact_semantic_logits(d_hidden, d_logits, 1);
+        else
+            dual_ar_->get_logits(d_hidden, d_logits, 1);
         profiling.decode_logits_ms += elapsed_ms(logits_start);
     }
     int32_t sem = sample_semantic(temperature, top_p, top_k, static_cast<uint64_t>(seed));
@@ -951,8 +1339,14 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
 
     const auto ar_decode_start = Clock::now();
     for (int step = 0; step < max_new_tokens; step++) {
+        if (callback.should_cancel && callback.should_cancel()) {
+            cancelled = true;
+            break;
+        }
         const auto embed_start = Clock::now();
-        dual_ar_->embed_for_decode(sem, curr_cbs.data(), d_embed, stream);
+        CUDA_CHECK(cudaMemcpyAsync(d_tokens, &sem, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        dual_ar_->embed_for_decode_device(d_tokens, d_codebook_tokens, d_embed, stream);
         profiling.decode_embed_ms += elapsed_ms(embed_start);
         int32_t cur_seq_len = prompt_len + step + 1;
         const auto seq_start = Clock::now();
@@ -961,11 +1355,15 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         const auto decode_start = Clock::now();
         dual_ar_->decode_step(d_embed, 1, prompt_len + step,
                               block_mgr_->k_cache(), block_mgr_->v_cache(),
-                              d_block_table, d_seq_len, d_hidden, d_hidden);
+                              d_block_table, d_seq_len, d_hidden, d_hidden,
+                              h_bt.data());
         profiling.decode_step_ms += elapsed_ms(decode_start);
         {
             const auto logits_start = Clock::now();
-            dual_ar_->get_logits(d_hidden, d_logits, 1);
+            if (compact_semantic_logits)
+                dual_ar_->get_compact_semantic_logits(d_hidden, d_logits, 1);
+            else
+                dual_ar_->get_logits(d_hidden, d_logits, 1);
             profiling.decode_logits_ms += elapsed_ms(logits_start);
         }
         int32_t sem_normal = sample_semantic(temperature, top_p, top_k, static_cast<uint64_t>(seed) + step + 1);
@@ -974,20 +1372,20 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         if (is_sem) { for (int w = 0; w < RAS_WIN_SIZE; w++) if (sem_history[w] == sem_normal) { in_win = true; break; } }
         int32_t sem_high = sem_normal;
         if (is_sem && in_win) {
-            const auto sample_start = Clock::now();
-            kernels::sample_top_k_top_p_semantic_eos(
-                d_logits, d_tokens + 1, 1, vocab_size, sem_start, sem_range, eos_id,
+            sem_high = sample_semantic(
                 RAS_HIGH_TEMP, RAS_HIGH_TOP_P, top_k,
-                static_cast<uint64_t>(seed) + step + 1 + 1000000, stream);
-            CUDA_CHECK(cudaMemcpy(&h_high_sample_token, d_tokens + 1, sizeof(int32_t), cudaMemcpyDeviceToHost));
-            sem_high = h_high_sample_token;
-            profiling.semantic_sample_ms += elapsed_ms(sample_start);
+                static_cast<uint64_t>(seed) + step + 1 + 1000000);
+            h_high_sample_token = sem_high;
         }
         int32_t next_sem = (is_sem && in_win) ? sem_high : sem_normal;
         std::vector<int32_t> next_cbs;
         gen_codebooks(next_sem, static_cast<uint64_t>(seed) + (step + 1) * num_codebooks, next_cbs, temperature, top_p, top_k);
         generated.push_back(sem);
+        generated_semantics.push_back(sem);
         for (auto c : curr_cbs) generated.push_back(c);
+        if (callback.on_audio_chunk) {
+            audio_streamer.push_frame(curr_cbs, callback.on_audio_chunk, total_start);
+        }
         if (callback.on_progress) callback.on_progress(step, max_new_tokens);
         if (debug_inference && step < 5) {
             spdlog::info("  step={} sem={} (normal={} high={}) cb0={} cb1={} cb_last={}",
@@ -1000,6 +1398,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         if (sem == eos_id) break;
     }
     profiling.ar_decode_ms = elapsed_ms(ar_decode_start);
+    profiling.cancelled = cancelled;
     }
     prompt_decode_done:
 
@@ -1023,18 +1422,15 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
             codes_flat[cb * code_len + i] = generated[i * stride + 1 + cb];
     maybe_dump_codes(codes_flat, 1, num_codebooks, code_len);
 
-    // One-shot DAC decode, then stream audio in chunks
-    std::vector<float> full_audio = audio_streamer.decode_full(codes_flat);
-    if (callback.on_audio_chunk) {
-        const int chunk_frames = 24;
-        const int chunk_samples = chunk_frames * dac_->config().hop_length() * 4;
-        for (int off = 0; off < static_cast<int>(full_audio.size()); off += chunk_samples) {
-            int n = std::min(chunk_samples, static_cast<int>(full_audio.size()) - off);
-            callback.on_audio_chunk(full_audio.data() + off, n);
-            if (profiling.streamed_audio_chunks == 0 && profiling.first_audio_ms == 0.0)
-                profiling.first_audio_ms = elapsed_ms(total_start);
-            profiling.streamed_audio_chunks += 1;
-        }
+    std::vector<float> full_audio;
+    if (callback.on_audio_chunk && !cancelled) {
+        audio_streamer.finish(callback.on_audio_chunk, total_start);
+        full_audio = audio_streamer.take_audio();
+    } else if (callback.on_audio_chunk) {
+        full_audio = audio_streamer.take_audio();
+    } else {
+        // Preserve maximum-context decoding quality for non-streaming requests.
+        full_audio = audio_streamer.decode_full(codes_flat);
     }
 
     TTSOutput audio_result;
@@ -1053,6 +1449,234 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     audio_result.profiling = profiling;
     log_profiling_summary(audio_result.profiling);
     return audio_result;
+}
+
+TTSOutput InferencePipeline::run_chunked_streaming(
+    const ChunkedStreamingRequest& req,
+    StreamCallback callback
+) {
+    const auto total_start = Clock::now();
+    TTSOutput aggregate;
+    aggregate.sample_rate = dac_->config().sample_rate;
+    const int num_codebooks = dual_ar_->config().num_codebooks;
+
+    std::vector<int32_t> ref_codes;
+    int ref_code_len = 0;
+    if (req.has_reference) {
+        RefCodeCacheEntry ref_entry = get_or_encode_ref_codes(
+            req.ref_audio, req.ref_num_samples, &aggregate.profiling);
+        ref_code_len = ref_entry.code_len;
+        ref_codes = std::move(ref_entry.codes);
+    }
+
+    // A text chunk must also fit in its generation budget. S2 speech commonly
+    // needs about 4-6 VQ frames per CJK character; use the conservative end so
+    // a low max_new_tokens value cannot silently truncate a packed chunk.
+    int effective_chunk_length = req.chunk_length;
+    if (effective_chunk_length > 0) {
+        const int token_limited_chars = std::max(12, (req.max_new_tokens - 16) / 6);
+        effective_chunk_length = std::min(effective_chunk_length, token_limited_chars);
+    }
+    const std::vector<std::string> text_chunks =
+        split_text_chunks(req.target_text, effective_chunk_length);
+    spdlog::info("Chunked streaming: {} UTF-8 bytes -> {} chunks (target={} characters)",
+                 req.target_text.size(), text_chunks.size(), effective_chunk_length);
+    if (text_chunks.empty()) {
+        aggregate.profiling.total_ms = elapsed_ms(total_start);
+        return aggregate;
+    }
+
+    std::vector<int32_t> prev_chunk_codes;
+    int prev_chunk_frames = 0;
+    std::string prev_chunk_text;
+    int aggregate_code_frames = 0;
+
+    for (std::size_t chunk_idx = 0; chunk_idx < text_chunks.size(); ++chunk_idx) {
+        PromptChunkInput input;
+        input.text_chunk = text_chunks[chunk_idx];
+        input.prev_chunk_text = prev_chunk_text;
+        input.has_reference = req.has_reference;
+        input.ref_text = req.ref_text;
+        input.ref_codes = req.has_reference ? &ref_codes : nullptr;
+        input.ref_code_len = req.has_reference ? ref_code_len : 0;
+        input.prev_chunk_codes = prev_chunk_codes.empty() ? nullptr : &prev_chunk_codes;
+        input.prev_chunk_frames = prev_chunk_frames;
+        input.history_frames = req.history_frames;
+
+        int prompt_len = 0;
+        const auto prompt_build_start = Clock::now();
+        std::vector<int32_t> prompt = build_chunk_prompt_tensor(
+            input, num_codebooks, &prompt_len);
+        aggregate.profiling.prompt_build_ms += elapsed_ms(prompt_build_start);
+
+        // Give the DAC decoder the same tail codes used to condition the AR
+        // prompt as real left context, so the first new frames of this chunk
+        // don't decode "cold" and create a click/buzz at the chunk boundary.
+        std::vector<int32_t> dac_seed_codes;
+        int dac_seed_frames = 0;
+        if (!prev_chunk_codes.empty() && req.history_frames > 0) {
+            dac_seed_frames = std::min(prev_chunk_frames, req.history_frames);
+            dac_seed_codes = tail_code_frames(
+                prev_chunk_codes, num_codebooks, prev_chunk_frames, req.history_frames);
+        }
+
+        TTSOutput chunk_result = run_with_prompt_tensor(
+            prompt,
+            num_codebooks,
+            prompt_len,
+            req.max_new_tokens,
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.seed + static_cast<int>(chunk_idx) * 9973,
+            req.repetition_penalty,
+            callback,
+            dac_seed_frames > 0 ? &dac_seed_codes : nullptr,
+            dac_seed_frames);
+
+        aggregate.audio_samples.insert(
+            aggregate.audio_samples.end(),
+            chunk_result.audio_samples.begin(),
+            chunk_result.audio_samples.end());
+        append_code_frames(
+            aggregate.generated_codes, aggregate_code_frames,
+            chunk_result.generated_codes, chunk_result.profiling.generated_frames,
+            num_codebooks);
+        aggregate_code_frames += chunk_result.profiling.generated_frames;
+
+        prev_chunk_codes = chunk_result.generated_codes;
+        prev_chunk_frames = chunk_result.profiling.generated_frames;
+        prev_chunk_text = text_chunks[chunk_idx];
+
+        aggregate.profiling.tokenize_ms += chunk_result.profiling.tokenize_ms;
+        aggregate.profiling.prefill_ms += chunk_result.profiling.prefill_ms;
+        aggregate.profiling.ar_decode_ms += chunk_result.profiling.ar_decode_ms;
+        aggregate.profiling.decode_embed_ms += chunk_result.profiling.decode_embed_ms;
+        aggregate.profiling.decode_step_ms += chunk_result.profiling.decode_step_ms;
+        aggregate.profiling.decode_logits_ms += chunk_result.profiling.decode_logits_ms;
+        aggregate.profiling.semantic_sample_ms += chunk_result.profiling.semantic_sample_ms;
+        aggregate.profiling.codebook_decode_ms += chunk_result.profiling.codebook_decode_ms;
+        aggregate.profiling.codebook_sample_ms += chunk_result.profiling.codebook_sample_ms;
+        aggregate.profiling.seq_update_ms += chunk_result.profiling.seq_update_ms;
+        aggregate.profiling.dac_decode_ms += chunk_result.profiling.dac_decode_ms;
+        aggregate.profiling.audio_copy_ms += chunk_result.profiling.audio_copy_ms;
+        aggregate.profiling.response_encode_ms += chunk_result.profiling.response_encode_ms;
+        aggregate.profiling.prompt_tokens = prompt_len;
+        aggregate.profiling.generated_frames += chunk_result.profiling.generated_frames;
+        aggregate.profiling.streamed_dac_calls += chunk_result.profiling.streamed_dac_calls;
+        aggregate.profiling.streamed_audio_chunks += chunk_result.profiling.streamed_audio_chunks;
+        aggregate.profiling.cancelled = chunk_result.profiling.cancelled;
+        if (aggregate.profiling.first_audio_ms == 0.0 &&
+            chunk_result.profiling.first_audio_ms > 0.0) {
+            aggregate.profiling.first_audio_ms = chunk_result.profiling.first_audio_ms;
+        }
+        if (chunk_result.profiling.cancelled) break;
+    }
+
+    aggregate.profiling.total_ms = elapsed_ms(total_start);
+    return aggregate;
+}
+
+InferencePipeline::RefCodeCacheEntry InferencePipeline::get_or_encode_ref_codes(
+    const float* ref_audio,
+    int ref_num_samples,
+    TTSProfiling* profiling
+) {
+    RefCodeCacheEntry entry;
+    const std::size_t cache_key = hash_ref_audio(ref_audio, ref_num_samples);
+
+    {
+        std::lock_guard<std::mutex> lock(ref_code_cache_mutex_);
+        auto it = ref_code_cache_.find(cache_key);
+        if (it != ref_code_cache_.end()) {
+            if (profiling) {
+                profiling->ref_cache_hit = true;
+                profiling->ref_code_frames = it->second.code_len;
+            }
+            return it->second;
+        }
+    }
+
+    const auto ref_encode_start = Clock::now();
+    int max_cb = (ref_num_samples / (dac_->config().hop_length() * 4)) + 16;
+    entry.codes.resize(static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * max_cb);
+
+    float* d_audio;
+    CUDA_CHECK(cudaMalloc(&d_audio, ref_num_samples * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_audio, ref_audio, ref_num_samples * sizeof(float),
+                          cudaMemcpyHostToDevice));
+    dac_->encode(d_audio, 1, ref_num_samples, entry.codes.data(), &entry.code_len);
+    CUDA_CHECK(cudaFree(d_audio));
+    entry.codes.resize(static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * entry.code_len);
+
+    if (profiling) {
+        profiling->ref_encode_ms = elapsed_ms(ref_encode_start);
+        profiling->ref_code_frames = entry.code_len;
+        profiling->ref_cache_hit = false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ref_code_cache_mutex_);
+        if (ref_code_cache_.size() >= kMaxRefCodeCacheEntries) {
+            ref_code_cache_.clear();
+        }
+        ref_code_cache_[cache_key] = entry;
+    }
+    spdlog::info("Encoded ref audio: {} samples -> {} code frames", ref_num_samples, entry.code_len);
+    return entry;
+}
+
+std::vector<int32_t> InferencePipeline::build_chunk_prompt_tensor(
+    const PromptChunkInput& input,
+    int num_codebooks,
+    int* prompt_len_out
+) {
+    const int cb_dim = num_codebooks + 1;
+    const int sem_begin = dual_ar_->config().semantic_begin_id;
+    std::vector<std::vector<int32_t>> rows(cb_dim);
+
+    if (input.has_reference) {
+        append_text_segment(rows, tokenizer_->encode_raw(
+            "<|im_start|>system\n"
+            "convert the provided text to speech reference to the following:\n\n"
+            "Text:\n"));
+        append_text_segment(rows, tokenizer_->encode_raw(
+            "<|speaker:0|>" + input.ref_text + "\n\nSpeech:\n"));
+        if (input.ref_codes && input.ref_code_len > 0) {
+            append_code_segment(rows, *input.ref_codes, num_codebooks, input.ref_code_len, sem_begin);
+        }
+        append_text_segment(rows, tokenizer_->encode_raw("<|im_end|>\n"));
+        if (input.prev_chunk_codes && input.prev_chunk_frames > 0) {
+            // Preserve the upstream Conversation ordering: the previous text is
+            // a user turn and its audio is an assistant voice turn. VQ history
+            // must never be inserted into the next user message.
+            append_text_segment(rows, tokenizer_->encode_raw(
+                "<|im_start|>user\n" + input.prev_chunk_text +
+                "<|im_end|>\n<|im_start|>assistant\n<|voice|>"));
+            std::vector<int32_t> history_codes = tail_code_frames(
+                *input.prev_chunk_codes, num_codebooks, input.prev_chunk_frames, input.history_frames);
+            const int history_len = input.history_frames > 0
+                ? std::min(input.prev_chunk_frames, input.history_frames)
+                : input.prev_chunk_frames;
+            append_code_segment(rows, history_codes, num_codebooks, history_len, sem_begin);
+            append_text_segment(rows, tokenizer_->encode_raw("<|im_end|>\n"));
+        }
+        append_text_segment(rows, tokenizer_->encode_raw("<|im_start|>user\n"));
+        append_text_segment(rows, tokenizer_->encode_raw(input.text_chunk));
+        append_text_segment(rows, tokenizer_->encode_raw("<|im_end|>\n<|im_start|>assistant\n<|voice|>"));
+    } else {
+        append_text_segment(rows, tokenizer_->encode_raw(
+            "<|im_start|>system\n"
+            "convert the provided text to speech<|im_end|>\n"
+            "<|im_start|>user\n"));
+        append_text_segment(rows, tokenizer_->encode_raw(input.text_chunk));
+        append_text_segment(rows, tokenizer_->encode_raw(
+            "<|im_end|>\n<|im_start|>assistant\n<|voice|>"));
+    }
+
+    const int prompt_len = static_cast<int>(rows[0].size());
+    if (prompt_len_out) *prompt_len_out = prompt_len;
+    return flatten_rows(rows);
 }
 
 std::vector<int32_t> InferencePipeline::build_ref_prompt(
@@ -1113,12 +1737,14 @@ TTSOutput InferencePipeline::run_with_ref_audio(
     const std::string& ref_text,
     const std::string& target_text,
     int max_new_tokens, float temperature, float top_p, int top_k, int seed,
+    float repetition_penalty,
     int chunk_length,
     int history_frames
 ) {
     return run_with_ref_audio_streaming(
         ref_audio, ref_num_samples, ref_text, target_text,
-        max_new_tokens, temperature, top_p, top_k, seed, chunk_length, history_frames, {});
+        max_new_tokens, temperature, top_p, top_k, seed, repetition_penalty,
+        chunk_length, history_frames, {});
 }
 
 TTSOutput InferencePipeline::run_with_ref_audio_streaming(
@@ -1126,10 +1752,28 @@ TTSOutput InferencePipeline::run_with_ref_audio_streaming(
     const std::string& ref_text,
     const std::string& target_text,
     int max_new_tokens, float temperature, float top_p, int top_k, int seed,
+    float repetition_penalty,
     int chunk_length,
     int history_frames,
     StreamCallback callback
 ) {
+    ChunkedStreamingRequest req;
+    req.target_text = target_text;
+    req.max_new_tokens = max_new_tokens;
+    req.temperature = temperature;
+    req.top_p = top_p;
+    req.repetition_penalty = repetition_penalty;
+    req.top_k = top_k;
+    req.seed = seed;
+    req.chunk_length = chunk_length;
+    req.history_frames = history_frames;
+    req.has_reference = true;
+    req.ref_text = ref_text;
+    req.ref_audio = ref_audio;
+    req.ref_num_samples = ref_num_samples;
+    return run_chunked_streaming(req, callback);
+
+#if 0
     const auto total_start = Clock::now();
     TTSProfiling ref_profiling;
     int num_codebooks = dual_ar_->config().num_codebooks;
@@ -1243,6 +1887,7 @@ TTSOutput InferencePipeline::run_with_ref_audio_streaming(
             top_p,
             top_k,
             seed + static_cast<int>(chunk_idx) * 9973,
+            1.1f,
             callback);
 
         aggregate.audio_samples.insert(
@@ -1264,6 +1909,7 @@ TTSOutput InferencePipeline::run_with_ref_audio_streaming(
 
     aggregate.profiling.total_ms = elapsed_ms(total_start);
     return aggregate;
+#endif
 }
 
 }  // namespace fish

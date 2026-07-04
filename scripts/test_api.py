@@ -51,12 +51,10 @@ def stream_tts_with_ref(
     chunk_length: int = 0,
     history_frames: int = 96,
     playback_buffer_ms: int = 500,
+    with_ref: bool = True,
 ) -> None:
     payload = {
         "text": text,
-        "ref_audio": load_ref_audio_b64(ref_wav),
-        "ref_audio_format": "wav",
-        "ref_text": load_ref_text(ref_text_path),
         "max_new_tokens": max_new_tokens,
         "temperature": 0.7,
         "top_p": 0.9,
@@ -66,13 +64,23 @@ def stream_tts_with_ref(
         "history_frames": history_frames,
     }
 
-    print(f"[INFO] Reference audio: {ref_wav}")
-    print(f"[INFO] Reference text: {ref_text_path}")
+    if with_ref:
+        payload.update(
+            {
+                "ref_audio": load_ref_audio_b64(ref_wav),
+                "ref_audio_format": "wav",
+                "ref_text": load_ref_text(ref_text_path),
+            }
+        )
+
+    if with_ref:
+        print(f"[INFO] Reference audio: {ref_wav}")
+        print(f"[INFO] Reference text: {ref_text_path}")
     print("[INFO] Starting streaming synthesis...")
     request_start = time.perf_counter()
 
     response = requests.post(
-        f"{base_url}/v1/tts/with-ref/stream",
+        f"{base_url}/v1/tts/{'with-ref/stream' if with_ref else 'stream'}",
         json=payload,
         stream=True,
         timeout=300,
@@ -106,8 +114,8 @@ def stream_tts_with_ref(
                 "f32le",
                 "-ar",
                 str(cur_sample_rate),
-                "-ac",
-                "1",
+                "-ch_layout",
+                "mono",
                 "-i",
                 "-",
             ],
@@ -206,6 +214,11 @@ def main() -> None:
         help="Do not play audio with ffplay",
     )
     parser.add_argument(
+        "--without-ref",
+        action="store_true",
+        help="Test /v1/tts/stream instead of /v1/tts/with-ref/stream",
+    )
+    parser.add_argument(
         "--max-new-tokens",
         default=300,
         type=int,
@@ -215,7 +228,7 @@ def main() -> None:
         "--chunk-length",
         default=120,
         type=int,
-        help="Target UTF-8 bytes per streaming text chunk; 0 disables chunking",
+        help="Target Unicode characters per streaming text chunk; 0 disables chunking",
     )
     parser.add_argument(
         "--history-frames",
@@ -231,10 +244,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not os.path.exists(args.ref_wav):
-        raise FileNotFoundError(f"Reference WAV not found: {args.ref_wav}")
-    if not os.path.exists(args.ref_text):
-        raise FileNotFoundError(f"Reference text not found: {args.ref_text}")
+    if not args.without_ref:
+        if not os.path.exists(args.ref_wav):
+            raise FileNotFoundError(f"Reference WAV not found: {args.ref_wav}")
+        if not os.path.exists(args.ref_text):
+            raise FileNotFoundError(f"Reference text not found: {args.ref_text}")
 
     base_url = f"http://{args.host}:{args.port}"
     for idx in range(args.repeat):
@@ -249,6 +263,7 @@ def main() -> None:
             chunk_length=args.chunk_length,
             history_frames=args.history_frames,
             playback_buffer_ms=args.playback_buffer_ms,
+            with_ref=not args.without_ref,
         )
 
 

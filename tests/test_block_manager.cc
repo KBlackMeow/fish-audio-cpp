@@ -278,7 +278,7 @@ TEST_F(BlockManagerTest, ThreadSafetyBasic) {
 
     std::vector<std::thread> threads;
     for (int t = 0; t < n_threads; t++) {
-        threads.emplace_back([&bm, t]() {
+        threads.emplace_back([&bm, t, n_ops]() {
             for (int i = 0; i < n_ops; i++) {
                 Sequence seq;
                 seq.seq_id = t * 1000 + i;

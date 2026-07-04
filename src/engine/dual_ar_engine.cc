@@ -49,7 +49,7 @@ static void gemm_fp16(int M_out, int N_out, int K,
         X, CUDA_R_16F, K,     // X is [N_out, K] row-major
         &beta,
         Y, CUDA_R_16F, M_out, // ldc=M_out: col-major [M_out, N_out] = row-major [N_out, M_out]
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 // ============================================================================
@@ -75,6 +75,26 @@ DualAREngine::DualAREngine(const DualARConfig& cfg, ModelLoader&& loader,
     }
     w_embedding_ = loader_.get("text_model.model.embeddings.weight");
     w_text_norm_ = loader_.get("text_model.model.norm.weight");
+
+    // A partially copied large model can retain valid headers and embeddings
+    // while later tensor regions are sparse/all-zero.  Such a model otherwise
+    // runs without an error but produces zero hidden states and meaningless
+    // audio, so reject it before allocating GPU memory.
+    if (w_text_norm_.dtype == DType::FP16) {
+        const auto* norm = w_text_norm_.as<__half>();
+        bool any_nonzero = false;
+        for (int64_t i = 0; i < w_text_norm_.numel(); ++i) {
+            if (__half2float(norm[i]) != 0.0f) {
+                any_nonzero = true;
+                break;
+            }
+        }
+        if (!any_nonzero) {
+            throw std::runtime_error(
+                "Invalid DualAR model: text_model.model.norm.weight is all zero "
+                "(the model file is likely incomplete or corrupted)");
+        }
+    }
 
     for (int l = 0; l < cfg_.n_fast_layer; l++) {
         auto p = "audio_decoder.layers." + std::to_string(l) + ".";
@@ -554,7 +574,8 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
 void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
                                __half* k_cache, __half* v_cache,
                                const int32_t* block_table, const int32_t* seq_lens,
-                               __half* output_embed, __half* fast_hidden)
+                               __half* output_embed, __half* fast_hidden,
+                               const int32_t* host_block_table)
 {
     int dim = cfg_.dim, n_q = cfg_.n_head, n_kv = cfg_.n_local_heads, D = cfg_.head_dim;
     int qkv_dim = (n_q + 2 * n_kv) * D;
@@ -565,10 +586,16 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
                                cudaMemcpyDeviceToDevice, stream_));
     __half* curr = ws3_;
 
-    // Read block table from GPU for KV cache writes
-    std::vector<int32_t> h_bt(128, -1);
-    if (block_table)
-        CUDA_CHECK(cudaMemcpy(h_bt.data(), block_table, 128 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    // The table is immutable for this request. Prefer the caller's host copy
+    // and avoid a device-to-host copy that would synchronize every AR step.
+    std::vector<int32_t> copied_block_table;
+    const int32_t* h_bt = host_block_table;
+    if (!h_bt && block_table) {
+        copied_block_table.assign(128, -1);
+        CUDA_CHECK(cudaMemcpy(copied_block_table.data(), block_table,
+                              128 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        h_bt = copied_block_table.data();
+    }
 
     int bs = 16;  // block size
 
@@ -608,7 +635,7 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
         if (k_cache && v_cache) {
             int blk_idx = token_pos / bs;
             int off_in_blk = token_pos % bs;
-            int phys = h_bt[blk_idx];
+            int phys = h_bt ? h_bt[blk_idx] : -1;
             if (phys >= 0) {
                 for (int h = 0; h < n_kv; h++) {
                     size_t doff = ((((size_t)phys * cfg_.n_layer + l) * n_kv + h) * bs + off_in_blk) * D;
@@ -662,6 +689,22 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
 // ============================================================================
 void DualAREngine::get_logits(const __half* h, __half* logits, int B) {
     quantized_gemm(cfg_.vocab_size, B, cfg_.dim, w_embedding_, h, logits);
+}
+
+void DualAREngine::get_compact_semantic_logits(const __half* h, __half* logits, int B) {
+    if (use_int8_)
+        throw std::runtime_error("Compact semantic logits require FP16 embedding weights");
+    if (B != 1)
+        throw std::runtime_error("Compact semantic logits currently require batch_size=1");
+
+    const int semantic_size = cfg_.semantic_end_id - cfg_.semantic_begin_id + 1;
+    const __half* weights = w_embedding_.as<__half>();
+    gemm_fp16(semantic_size, B, cfg_.dim,
+              weights + static_cast<std::size_t>(cfg_.semantic_begin_id) * cfg_.dim,
+              h, logits, cublas_);
+    gemm_fp16(1, B, cfg_.dim,
+              weights + static_cast<std::size_t>(cfg_.im_end_token_id) * cfg_.dim,
+              h, logits + semantic_size, cublas_);
 }
 
 // ============================================================================

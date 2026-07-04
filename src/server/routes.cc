@@ -224,6 +224,21 @@ std::string encode_pcm_f32_base64(const float* samples, int n_samples) {
 }
 
 std::string encode_wav_base64(const float* samples, int n_samples, int sample_rate) {
+    return httplib::detail::base64_encode(encode_wav_bytes(samples, n_samples, sample_rate));
+}
+
+std::string encode_pcm_s16_bytes(const float* samples, int n_samples) {
+    std::string pcm;
+    pcm.reserve(static_cast<std::size_t>(std::max(0, n_samples)) * 2);
+    for (int i = 0; i < n_samples; ++i) {
+        const int16_t value = static_cast<int16_t>(
+            std::lrint(sanitize_sample(samples[i]) * 32767.0f));
+        append_le16(pcm, static_cast<uint16_t>(value));
+    }
+    return pcm;
+}
+
+std::string encode_wav_bytes(const float* samples, int n_samples, int sample_rate) {
     const int safe_samples = std::max(0, n_samples);
     const uint32_t data_bytes = static_cast<uint32_t>(safe_samples) * 2;
 
@@ -247,23 +262,27 @@ std::string encode_wav_base64(const float* samples, int n_samples, int sample_ra
         int16_t pcm = static_cast<int16_t>(std::lrint(v * 32767.0f));
         append_le16(wav, static_cast<uint16_t>(pcm));
     }
-    return httplib::detail::base64_encode(wav);
+    return wav;
+}
+
+DecodedAudio decode_audio_bytes(const std::string& bytes,
+                                int target_rate,
+                                int default_pcm_rate,
+                                const std::string& format_hint) {
+    if (bytes.empty())
+        throw std::runtime_error("Reference audio decoded to empty bytes");
+    if (format_hint == "wav" || (format_hint == "auto" && is_wav_bytes(bytes)))
+        return decode_wav_bytes(bytes, target_rate);
+    if (format_hint == "pcm_f32" || format_hint == "float32" || format_hint == "auto")
+        return decode_pcm_f32_bytes(bytes, default_pcm_rate > 0 ? default_pcm_rate : target_rate);
+    throw std::runtime_error("Unsupported reference audio format: " + format_hint);
 }
 
 DecodedAudio decode_audio_base64(const std::string& encoded,
                                   int target_rate,
                                   int default_pcm_rate,
                                   const std::string& format_hint) {
-    std::string bytes = base64_decode(encoded);
-    if (bytes.empty())
-        throw std::runtime_error("Reference audio base64 decoded to empty bytes");
-
-    if (format_hint == "wav" || (format_hint == "auto" && is_wav_bytes(bytes)))
-        return decode_wav_bytes(bytes, target_rate);
-    if (format_hint == "pcm_f32" || format_hint == "float32" || format_hint == "auto")
-        return decode_pcm_f32_bytes(bytes, default_pcm_rate > 0 ? default_pcm_rate : target_rate);
-
-    throw std::runtime_error("Unsupported reference audio format: " + format_hint);
+    return decode_audio_bytes(base64_decode(encoded), target_rate, default_pcm_rate, format_hint);
 }
 
 }  // namespace fish::routes

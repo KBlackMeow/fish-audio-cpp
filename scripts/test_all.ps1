@@ -30,12 +30,18 @@ if (-not $OutputDir) { $OutputDir = Join-Path $RootDir "output" }
 $Bin  = Join-Path $BuildDir "Release\fish-server.exe"
 $Seed = 42
 
-$CudaPath   = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+$CudaPath = $env:CUDA_PATH
+if (-not $CudaPath -or -not (Test-Path $CudaPath)) {
+    $CudaPath = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $CudaPath) { throw "CUDA Toolkit not found" }
 $CudaArch   = "89"   # RTX 4090 — change if needed (RTX 3090/3080 → 86, RTX 2080 → 75)
 $Toolset    = "v143,cuda=$CudaPath"
 
-# 把 CUDA / cuDNN DLL 目录加入当前会话 PATH，让 exe 能找到运行时库
-$env:PATH = "$CudaPath\bin;C:\Program Files\NVIDIA\CUDNN\v9.23\bin\12.9\x64;$env:PATH"
+# Build tools still need CUDA on PATH. Runtime DLLs are copied beside the exe by CMake.
+$env:PATH = "$CudaPath\bin;$env:PATH"
 
 # ── models ────────────────────────────────────────────────────────────────────
 

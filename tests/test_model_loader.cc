@@ -3,10 +3,15 @@
 #include <fstream>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <vector>
 
 namespace fish {
 namespace {
+
+std::string temp_test_path(const char* filename) {
+    return (std::filesystem::temp_directory_path() / filename).string();
+}
 
 // Helper: write a minimal .bin file and return its path.
 // The file is created in the current directory and cleaned up in TearDown.
@@ -87,7 +92,7 @@ private:
 };
 
 TEST(ModelLoaderTest, LoadValidBinFile) {
-    BinFile bf("/tmp/test_model_loader_valid.bin");
+    BinFile bf(temp_test_path("test_model_loader_valid.bin"));
 
     BinFile::Spec spec_a;
     spec_a.name = "weight_a";
@@ -137,26 +142,27 @@ TEST(ModelLoaderTest, LoadValidBinFile) {
 
 TEST(ModelLoaderTest, RejectsInvalidMagic) {
     // Write a file with wrong magic
-    std::ofstream out("/tmp/test_model_loader_bad_magic.bin", std::ios::binary);
+    const std::string path = temp_test_path("test_model_loader_bad_magic.bin");
+    std::ofstream out(path, std::ios::binary);
     uint32_t bad_magic = 0xDEADBEEF;
     out.write(reinterpret_cast<const char*>(&bad_magic), 4);
     out.close();
 
     ModelLoader loader;
-    EXPECT_FALSE(loader.load("/tmp/test_model_loader_bad_magic.bin"));
+    EXPECT_FALSE(loader.load(path));
     EXPECT_EQ(loader.num_tensors(), 0);
 
-    std::remove("/tmp/test_model_loader_bad_magic.bin");
+    std::remove(path.c_str());
 }
 
 TEST(ModelLoaderTest, RejectsNonExistentFile) {
     ModelLoader loader;
-    EXPECT_FALSE(loader.load("/tmp/does_not_exist_xyz.bin"));
+    EXPECT_FALSE(loader.load(temp_test_path("does_not_exist_xyz.bin")));
     EXPECT_EQ(loader.num_tensors(), 0);
 }
 
 TEST(ModelLoaderTest, MoveSemantics) {
-    BinFile bf("/tmp/test_model_loader_move.bin");
+    BinFile bf(temp_test_path("test_model_loader_move.bin"));
 
     BinFile::Spec spec;
     spec.name = "tensor_x";
@@ -189,7 +195,7 @@ TEST(ModelLoaderTest, MoveSemantics) {
 }
 
 TEST(ModelLoaderTest, UnloadClearsState) {
-    BinFile bf("/tmp/test_model_loader_unload.bin");
+    BinFile bf(temp_test_path("test_model_loader_unload.bin"));
 
     BinFile::Spec spec;
     spec.name = "tensor_y";
@@ -211,7 +217,7 @@ TEST(ModelLoaderTest, UnloadClearsState) {
 }
 
 TEST(ModelLoaderTest, DataPointersAreValid) {
-    BinFile bf("/tmp/test_model_loader_data.bin");
+    BinFile bf(temp_test_path("test_model_loader_data.bin"));
 
     BinFile::Spec spec_a;
     spec_a.name = "data_tensor";

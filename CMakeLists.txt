@@ -50,6 +50,42 @@ if(WIN32)
       "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/include"
       "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/include"
     REQUIRED)
+
+  # Keep runtime dependencies next to the executable so launching fish-server
+  # does not depend on the caller's PATH. cuDNN 9 is split across several DLLs,
+  # therefore copy the complete matching runtime directory.
+  get_filename_component(CUDNN_LIBRARY_DIR "${CUDNN_LIBRARY}" DIRECTORY)
+  get_filename_component(CUDNN_CUDA_VERSION_DIR "${CUDNN_LIBRARY_DIR}" DIRECTORY)
+  get_filename_component(CUDNN_LIB_DIR "${CUDNN_CUDA_VERSION_DIR}" DIRECTORY)
+  get_filename_component(CUDNN_ROOT_DIR "${CUDNN_LIB_DIR}" DIRECTORY)
+  get_filename_component(CUDNN_CUDA_VERSION "${CUDNN_CUDA_VERSION_DIR}" NAME)
+  set(CUDNN_BIN_HINT "${CUDNN_ROOT_DIR}/bin/${CUDNN_CUDA_VERSION}/x64")
+
+  find_path(CUDNN_BIN_DIR
+    NAMES cudnn64_9.dll cudnn64_8.dll
+    HINTS
+      "${CUDNN_BIN_HINT}"
+      "$ENV{CUDNN_PATH}/bin"
+      "$ENV{CUDNN_PATH}/bin/x64"
+    PATHS
+      "C:/Program Files/NVIDIA/CUDNN/v9.23/bin/12.9/x64"
+      "C:/Program Files/NVIDIA/CUDNN/v9.23/bin/13.3/x64"
+      "C:/Program Files/NVIDIA/CUDNN/v9.x/bin/x64"
+    REQUIRED)
+
+  file(GLOB CUDNN_RUNTIME_DLLS CONFIGURE_DEPENDS "${CUDNN_BIN_DIR}/cudnn*.dll")
+  file(GLOB CUDA_RUNTIME_DLLS CONFIGURE_DEPENDS
+    "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
+    "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll")
+
+  if(NOT CUDNN_RUNTIME_DLLS)
+    message(FATAL_ERROR "No cuDNN runtime DLLs found in ${CUDNN_BIN_DIR}")
+  endif()
+  if(NOT CUDA_RUNTIME_DLLS)
+    message(FATAL_ERROR "No cuBLAS runtime DLLs found in ${CUDAToolkit_BIN_DIR}")
+  endif()
+
+  message(STATUS "cuDNN runtime: ${CUDNN_BIN_DIR}")
 else()
   find_library(CUDNN_LIBRARY cudnn PATHS ${CUDAToolkit_LIBRARY_DIR} /usr/lib/x86_64-linux-gnu REQUIRED)
   find_path(CUDNN_INCLUDE_DIR cudnn.h
@@ -153,6 +189,15 @@ target_link_libraries(fish_core PUBLIC
 add_executable(fish-server src/main.cc)
 target_link_libraries(fish-server PRIVATE fish_core httplib::httplib cxxopts::cxxopts)
 
+if(WIN32)
+  add_custom_command(TARGET fish-server POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      ${CUDNN_RUNTIME_DLLS}
+      ${CUDA_RUNTIME_DLLS}
+      $<TARGET_FILE_DIR:fish-server>
+    COMMENT "Copying CUDA and cuDNN runtime DLLs next to fish-server")
+endif()
+
 # Tests
 enable_testing()
 add_executable(test_fish
@@ -163,6 +208,15 @@ add_executable(test_fish
   tests/test_scheduler.cc
   tests/test_integration.cc
   tests/test_model_loader.cc
+  tests/test_http_server_compat.cc
 )
 target_link_libraries(test_fish PRIVATE fish_core GTest::gtest GTest::gtest_main)
+if(WIN32)
+  add_custom_command(TARGET test_fish POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      ${CUDNN_RUNTIME_DLLS}
+      ${CUDA_RUNTIME_DLLS}
+      $<TARGET_FILE_DIR:test_fish>
+    COMMENT "Copying CUDA and cuDNN runtime DLLs next to test_fish")
+endif()
 add_test(NAME fish_tests COMMAND test_fish)

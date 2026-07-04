@@ -94,6 +94,14 @@ bool int8_profile_enabled() {
     return enabled;
 }
 
+bool int8_weight_only_enabled() {
+    static bool enabled = [] {
+        const char* value = std::getenv("FISH_INT8_WEIGHT_ONLY");
+        return value && *value && std::string(value) != "0";
+    }();
+    return enabled;
+}
+
 void ensure_buffer(void** ptr, size_t* have, size_t need) {
     if (*have >= need) return;
     if (*ptr) CUDA_CHECK(cudaFree(*ptr));
@@ -308,6 +316,51 @@ __global__ void int8_matvec_dequant_kernel(
     }
 }
 
+// Weight-only batch=1 path: avoid per-layer activation quantization and keep
+// FP16 activations at full precision. This trades extra FP32 FMAs for fewer
+// launches and half the weight bandwidth of an FP16 GEMV.
+__global__ void int8_weight_only_matvec_kernel(
+    const int8_t* __restrict__ W,
+    const __half* __restrict__ w_scale,
+    const __half* __restrict__ smooth_inv,
+    const __half* __restrict__ X,
+    __half* __restrict__ Y,
+    int M,
+    int K,
+    int groups,
+    int group_size)
+{
+    int row = blockIdx.x;
+    if (row >= M) return;
+
+    const int8_t* w_row = W + static_cast<size_t>(row) * K;
+    float local = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const int start = g * group_size;
+        const int end = min(start + group_size, K);
+        float group_sum = 0.0f;
+        for (int k = start + threadIdx.x; k < end; k += blockDim.x) {
+            float x = __half2float(X[k]);
+            if (smooth_inv) x *= __half2float(smooth_inv[k]);
+            group_sum += static_cast<float>(w_row[k]) * x;
+        }
+        const float ws = groups == 1
+            ? __half2float(w_scale[row])
+            : __half2float(w_scale[static_cast<size_t>(row) * groups + g]);
+        local += group_sum * ws;
+    }
+
+    __shared__ float reduce_buf[kThreads];
+    reduce_buf[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            reduce_buf[threadIdx.x] += reduce_buf[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) Y[row] = __float2half(reduce_buf[0]);
+}
+
 __global__ void int8_smallbatch_dequant_kernel(
     const int8_t* __restrict__ W,
     const __half* __restrict__ w_scale,
@@ -395,6 +448,14 @@ void int8_dequant_gemm_fp16(
 {
     if (group_size <= 0 || group_size > K) group_size = K;
     int groups = (K + group_size - 1) / group_size;
+
+    if (N == 1 && int8_weight_only_enabled()) {
+        int8_weight_only_matvec_kernel<<<M, kThreads, 0, stream>>>(
+            W, scale, smooth_inv, X, Y, M, K, groups, group_size);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     bool profile = int8_profile_enabled();
     double quant_ms = 0.0;
     double memset_ms = 0.0;

@@ -1,1 +1,28 @@
-../../checkpoints/s2-pro/dac_config.json
+{
+  "sample_rate": 44100,
+  "block_size": 2048,
+  "n_layer": 8,
+  "n_head": 8,
+  "dim": 512,
+  "intermediate_size": 1536,
+  "head_dim": 64,
+  "rope_base": 10000.0,
+  "norm_eps": 1e-05,
+  "codebook_size": 1024,
+  "num_codebooks": 10,
+  "latent_dim": 1024,
+  "channels_first": true,
+  "pos_embed_type": "rope",
+  "encoder_rates": [
+    2,
+    4,
+    8,
+    8
+  ],
+  "decoder_rates": [
+    8,
+    8,
+    4,
+    2
+  ]
+}

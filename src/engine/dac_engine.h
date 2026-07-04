@@ -113,6 +113,7 @@ private:
     // Encoder workspace
     __half* encoder_buf_h_ = nullptr;   // FP16 scratch for encoder forward pass
     float* encoder_buf_ = nullptr;      // FP32 scratch for RVQ residual
+    size_t encoder_buf_h_elems_ = 0;
     size_t encoder_buf_elems_ = 0;
 
     void load_decoder_weights();

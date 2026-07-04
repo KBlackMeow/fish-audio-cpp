@@ -947,8 +947,10 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         ((audio_len + frame_length - 1) / frame_length) * frame_length;
     int L = padded_audio_len;
 
-    // Ensure decoder scratch + encoder buffers are allocated
-    size_t need = static_cast<size_t>(B) * padded_audio_len * 1024;
+    // The largest channels-first encoder activation is block.0:
+    // 64 channels at the original padded audio length. Later stages increase
+    // channels only after downsampling, so they are smaller than this bound.
+    size_t need = static_cast<size_t>(B) * padded_audio_len * 64;
     if (!decoder_buf_a_ || need > decoder_buf_elems_) {
         if (decoder_buf_a_) { cudaFree(decoder_buf_a_); cudaFree(decoder_buf_b_);
                               cudaFree(decoder_buf_c_); cudaFree(decoder_buf_d_); }
@@ -1375,14 +1377,26 @@ void DACEngine::encode(const float* audio, int batch_size, int audio_len,
     const int padded_audio_len =
         ((audio_len + frame_length - 1) / frame_length) * frame_length;
 
-    // Pre-allocate encoder buffers (encode_waveform_native latches latent_out to encoder_buf_)
-    size_t enc_need = static_cast<size_t>(B) * padded_audio_len * 1024;
-    if (enc_need > encoder_buf_elems_) {
+    // encoder_buf_h_ stores the input and selected 1024-channel activations
+    // after the 512x encoder downsampling. encoder_buf_ only stores the final
+    // FP32 latent [B, 1024, T_code]. Keep separate capacities: using
+    // audio_len*1024 for both used several unnecessary gigabytes.
+    const size_t encoder_stage_len =
+        (static_cast<size_t>(padded_audio_len) + 511) / 512;
+    const size_t half_need = static_cast<size_t>(B) * std::max(
+        static_cast<size_t>(padded_audio_len),
+        static_cast<size_t>(DAC_LATENT_DIM) * encoder_stage_len);
+    const size_t latent_frames = static_cast<size_t>(padded_audio_len) / frame_length;
+    const size_t latent_need = static_cast<size_t>(B) * DAC_LATENT_DIM * latent_frames;
+    if (half_need > encoder_buf_h_elems_) {
         if (encoder_buf_h_) cudaFree(encoder_buf_h_);
-        if (encoder_buf_)  cudaFree(encoder_buf_);
-        CUDA_CHECK(cudaMalloc(&encoder_buf_h_, enc_need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&encoder_buf_,  enc_need * sizeof(float)));
-        encoder_buf_elems_ = enc_need;
+        CUDA_CHECK(cudaMalloc(&encoder_buf_h_, half_need * sizeof(__half)));
+        encoder_buf_h_elems_ = half_need;
+    }
+    if (latent_need > encoder_buf_elems_) {
+        if (encoder_buf_) cudaFree(encoder_buf_);
+        CUDA_CHECK(cudaMalloc(&encoder_buf_, latent_need * sizeof(float)));
+        encoder_buf_elems_ = latent_need;
     }
 
     // Step 1: encoder forward (audio → latent z)
@@ -1436,6 +1450,16 @@ void DACEngine::encode(const float* audio, int batch_size, int audio_len,
         CUDA_CHECK(cudaMemcpy(codes, d_codes, cb_bytes, cudaMemcpyDeviceToHost));
         cudaFree(d_codes); cudaFree(d_res); cudaFree(d_next);
     }
+
+    // Encoder activations require a much larger shared half workspace than
+    // incremental decoding. Release it now so the next decode allocates only
+    // for its small VQ window instead of retaining the encoder peak.
+    if (decoder_buf_a_) cudaFree(decoder_buf_a_);
+    if (decoder_buf_b_) cudaFree(decoder_buf_b_);
+    if (decoder_buf_c_) cudaFree(decoder_buf_c_);
+    if (decoder_buf_d_) cudaFree(decoder_buf_d_);
+    decoder_buf_a_ = decoder_buf_b_ = decoder_buf_c_ = decoder_buf_d_ = nullptr;
+    decoder_buf_elems_ = 0;
 
     *code_len = T_code;
     spdlog::info("DACEngine::encode: {} samples → {} code frames", audio_len, T_code);
