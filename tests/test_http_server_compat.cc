@@ -1,6 +1,7 @@
 #include "server/http_server.h"
 #include "server/routes.h"
 #include <gtest/gtest.h>
+#include <cmath>
 #include <cstdint>
 
 namespace fish {
@@ -99,6 +100,41 @@ TEST(HttpServerCompatTest, RejectsInvalidCompatibilityValues) {
             nlohmann::json{{"text", "hello"}, {"latency", "fast"}},
             false, 44100),
         std::runtime_error);
+}
+
+TEST(HttpServerCompatTest, RejectsReferenceAudioLongerThanThirtySeconds) {
+    routes::DecodedAudio audio;
+    audio.sample_rate = 100;
+    audio.samples.resize(3001);
+
+    try {
+        detail::validate_reference_duration(audio);
+        FAIL() << "Expected an over-length reference audio error";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("30.0"), std::string::npos);
+    }
+}
+
+TEST(HttpServerCompatTest, AcceptsReferenceAudioAtThirtySeconds) {
+    routes::DecodedAudio audio;
+    audio.sample_rate = 100;
+    audio.samples.resize(3000);
+    EXPECT_NO_THROW(detail::validate_reference_duration(audio));
+}
+
+TEST(HttpServerCompatTest, TimeStretchChangesDurationAndKeepsDefaultUnchanged) {
+    constexpr int sample_rate = 1000;
+    std::vector<float> audio(sample_rate * 4);
+    for (std::size_t i = 0; i < audio.size(); ++i) {
+        audio[i] = std::sin(static_cast<float>(i) * 0.1f);
+    }
+
+    EXPECT_EQ(routes::time_stretch(audio, sample_rate, 1.0f), audio);
+    const auto faster = routes::time_stretch(audio, sample_rate, 2.0f);
+    const auto slower = routes::time_stretch(audio, sample_rate, 0.5f);
+    EXPECT_NEAR(static_cast<double>(faster.size()), audio.size() / 2.0, 200.0);
+    EXPECT_NEAR(static_cast<double>(slower.size()), audio.size() * 2.0, 400.0);
+    EXPECT_THROW(routes::time_stretch(audio, sample_rate, 2.1f), std::runtime_error);
 }
 
 }  // namespace

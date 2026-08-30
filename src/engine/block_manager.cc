@@ -44,11 +44,43 @@ void BlockManager::init_gpu_memory() {
 
     // Block table + seq lens for up to 64 concurrent seqs
     static constexpr int max_seqs = 64;
-    static constexpr int max_blocks_per_seq = 256;  // 256*16 = 4096 tokens max
     CUDA_CHECK(cudaMallocAsync(&block_table_gpu_,
-                               max_seqs * max_blocks_per_seq * sizeof(int32_t), stream_));
+                               max_seqs * cfg_.max_blocks_per_seq * sizeof(int32_t), stream_));
     CUDA_CHECK(cudaMallocAsync(&seq_lens_gpu_,
                                max_seqs * sizeof(int32_t), stream_));
+}
+
+bool BlockManager::ensure_capacity(size_t required_blocks) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (required_blocks <= cfg_.max_blocks) return true;
+    if (required_blocks > cfg_.max_blocks_per_seq) return false;
+    if (free_list_.size() != cfg_.max_blocks) {
+        spdlog::warn("Cannot resize KV cache while blocks are in use");
+        return false;
+    }
+
+    const size_t old_blocks = cfg_.max_blocks;
+    const size_t per_cache = required_blocks * cfg_.n_layers * cfg_.n_heads
+        * cfg_.block_size * cfg_.head_dim * sizeof(__half);
+    __half* new_k_cache = nullptr;
+    __half* new_v_cache = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&new_k_cache, per_cache, stream_));
+    CUDA_CHECK(cudaMallocAsync(&new_v_cache, per_cache, stream_));
+    CUDA_CHECK(cudaMemsetAsync(new_k_cache, 0, per_cache, stream_));
+    CUDA_CHECK(cudaMemsetAsync(new_v_cache, 0, per_cache, stream_));
+    if (k_cache_) CUDA_CHECK(cudaFreeAsync(k_cache_, stream_));
+    if (v_cache_) CUDA_CHECK(cudaFreeAsync(v_cache_, stream_));
+    k_cache_ = new_k_cache;
+    v_cache_ = new_v_cache;
+    cfg_.max_blocks = required_blocks;
+
+    for (uint32_t i = static_cast<uint32_t>(old_blocks);
+         i < static_cast<uint32_t>(required_blocks); ++i) {
+        free_list_.push(i);
+    }
+    spdlog::info("Expanded KV cache: {} -> {} blocks ({} tokens)",
+                 old_blocks, required_blocks, required_blocks * cfg_.block_size);
+    return true;
 }
 
 bool BlockManager::allocate_blocks(Sequence& seq, int n_blocks) {

@@ -19,6 +19,9 @@ std::string encode_pcm_f32_base64(const float* samples, int n_samples);
 std::string encode_wav_base64(const float* samples, int n_samples, int sample_rate);
 std::string encode_pcm_s16_bytes(const float* samples, int n_samples);
 std::string encode_wav_bytes(const float* samples, int n_samples, int sample_rate);
+std::vector<float> time_stretch(const std::vector<float>& samples,
+                                int sample_rate,
+                                float speed);
 DecodedAudio decode_audio_bytes(const std::string& bytes,
                                 int target_rate,
                                 int default_pcm_rate = 44100,

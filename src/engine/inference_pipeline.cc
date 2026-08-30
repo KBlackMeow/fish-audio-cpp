@@ -718,7 +718,18 @@ TTSOutput InferencePipeline::run_streaming(
     // Step 3: Allocate blocks
     Sequence seq;
     seq.seq_id = 0;
-    int n_blocks = (prompt_len + max_new_tokens + 15) / 16 + 1;
+    if (max_new_tokens < 0 || prompt_len + max_new_tokens > dual_ar_->config().max_seq_len) {
+        spdlog::error("Requested context exceeds model limit: prompt={} max_new={} limit={}",
+                      prompt_len, max_new_tokens, dual_ar_->config().max_seq_len);
+        CUDA_CHECK(cudaFree(d_prompt));
+        return {};
+    }
+    int n_blocks = (prompt_len + max_new_tokens + 15) / 16;
+    if (!block_mgr_->ensure_capacity(n_blocks)) {
+        spdlog::error("Cannot expand KV cache to {} blocks", n_blocks);
+        CUDA_CHECK(cudaFree(d_prompt));
+        return {};
+    }
     if (!block_mgr_->allocate_blocks(seq, n_blocks)) {
         spdlog::error("Not enough blocks");
         CUDA_CHECK(cudaFree(d_prompt));
@@ -730,13 +741,13 @@ TTSOutput InferencePipeline::run_streaming(
     // Step 4: Sync block table to GPU
     int32_t* d_block_table;
     int32_t* d_seq_len;
-    CUDA_CHECK(cudaMalloc(&d_block_table, 256 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_block_table, n_blocks * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_seq_len, sizeof(int32_t)));
 
-    std::vector<int32_t> h_bt(256, -1);
+    std::vector<int32_t> h_bt(n_blocks, -1);
     for (size_t i = 0; i < seq.block_table.size(); i++)
         h_bt[i] = static_cast<int32_t>(seq.block_table[i]);
-    CUDA_CHECK(cudaMemcpy(d_block_table, h_bt.data(), 256 * sizeof(int32_t),
+    CUDA_CHECK(cudaMemcpy(d_block_table, h_bt.data(), n_blocks * sizeof(int32_t),
                           cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_seq_len, &seq.seq_len, sizeof(int32_t),
                           cudaMemcpyHostToDevice));
@@ -750,7 +761,7 @@ TTSOutput InferencePipeline::run_streaming(
     dual_ar_->prefill(d_prompt, 1, prompt_len, 1,
                       block_mgr_->k_cache(), block_mgr_->v_cache(),
                       d_block_table, d_seq_len,
-                      d_hidden, d_fast);
+                      d_hidden, d_fast, n_blocks);
     profiling.prefill_ms = elapsed_ms(prefill_start);
 
     // Diagnostic: verify prefill hidden state varies with input
@@ -939,7 +950,7 @@ TTSOutput InferencePipeline::run_streaming(
         dual_ar_->decode_step(d_embed, 1, prompt_len + step,
                               block_mgr_->k_cache(), block_mgr_->v_cache(),
                               d_block_table, d_seq_len,
-                              d_hidden, d_hidden);
+                              d_hidden, d_hidden, h_bt.data(), n_blocks);
         profiling.decode_step_ms += elapsed_ms(decode_start);
 
         // 3. Sample next semantic token (normal + RAS high-temp fallback)
@@ -1172,7 +1183,18 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     // Block manager
     Sequence seq;
     seq.seq_id = 0;
-    int n_blocks = (prompt_len + max_new_tokens + 15) / 16 + 1;
+    if (max_new_tokens < 0 || prompt_len + max_new_tokens > dual_ar_->config().max_seq_len) {
+        spdlog::error("Requested context exceeds model limit: prompt={} max_new={} limit={}",
+                      prompt_len, max_new_tokens, dual_ar_->config().max_seq_len);
+        CUDA_CHECK(cudaFree(d_prompt));
+        return {};
+    }
+    int n_blocks = (prompt_len + max_new_tokens + 15) / 16;
+    if (!block_mgr_->ensure_capacity(n_blocks)) {
+        spdlog::error("Cannot expand KV cache to {} blocks", n_blocks);
+        CUDA_CHECK(cudaFree(d_prompt));
+        return {};
+    }
     if (!block_mgr_->allocate_blocks(seq, n_blocks)) {
         spdlog::error("Not enough blocks");
         CUDA_CHECK(cudaFree(d_prompt));
@@ -1183,12 +1205,12 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
 
     int32_t* d_block_table;
     int32_t* d_seq_len;
-    CUDA_CHECK(cudaMalloc(&d_block_table, 256 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_block_table, n_blocks * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_seq_len, sizeof(int32_t)));
-    std::vector<int32_t> h_bt(256, -1);
+    std::vector<int32_t> h_bt(n_blocks, -1);
     for (size_t i = 0; i < seq.block_table.size(); i++)
         h_bt[i] = static_cast<int32_t>(seq.block_table[i]);
-    CUDA_CHECK(cudaMemcpy(d_block_table, h_bt.data(), 256 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_block_table, h_bt.data(), n_blocks * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_seq_len, &seq.seq_len, sizeof(int32_t), cudaMemcpyHostToDevice));
 
     // GPU buffers
@@ -1200,7 +1222,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     dual_ar_->prefill(d_prompt, 1, prompt_len, cb_dim,
                       block_mgr_->k_cache(), block_mgr_->v_cache(),
                       d_block_table, d_seq_len,
-                      d_hidden, d_fast);
+                      d_hidden, d_fast, n_blocks);
     profiling.prefill_ms = elapsed_ms(prefill_start);
 
     if (debug_inference) {
@@ -1356,7 +1378,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         dual_ar_->decode_step(d_embed, 1, prompt_len + step,
                               block_mgr_->k_cache(), block_mgr_->v_cache(),
                               d_block_table, d_seq_len, d_hidden, d_hidden,
-                              h_bt.data());
+                              h_bt.data(), n_blocks);
         profiling.decode_step_ms += elapsed_ms(decode_start);
         {
             const auto logits_start = Clock::now();

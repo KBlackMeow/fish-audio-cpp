@@ -369,7 +369,8 @@ void DualAREngine::quantized_gemm(int M_out, int N_out, int K,
 void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_stride,
                            __half* k_cache, __half* v_cache,
                            const int32_t* block_table, const int32_t* /*seq_lens*/,
-                           __half* last_hidden_state, __half* hidden_states_for_fast)
+                           __half* last_hidden_state, __half* hidden_states_for_fast,
+                           int max_blocks_per_seq)
 {
     ensure_workspace_tokens(B * T);
 
@@ -454,9 +455,10 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
     __half* curr = ws3_;
 
     // Read block table from GPU for KV cache writes
-    std::vector<int32_t> h_bt(128, -1);
+    std::vector<int32_t> h_bt(max_blocks_per_seq, -1);
     if (block_table)
-        CUDA_CHECK(cudaMemcpy(h_bt.data(), block_table, 128 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_bt.data(), block_table,
+                              max_blocks_per_seq * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
     // --- Layer loop ---
     for (int l = 0; l < cfg_.n_layer; l++) {
@@ -575,7 +577,8 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
                                __half* k_cache, __half* v_cache,
                                const int32_t* block_table, const int32_t* seq_lens,
                                __half* output_embed, __half* fast_hidden,
-                               const int32_t* host_block_table)
+                               const int32_t* host_block_table,
+                               int max_blocks_per_seq)
 {
     int dim = cfg_.dim, n_q = cfg_.n_head, n_kv = cfg_.n_local_heads, D = cfg_.head_dim;
     int qkv_dim = (n_q + 2 * n_kv) * D;
@@ -591,9 +594,9 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
     std::vector<int32_t> copied_block_table;
     const int32_t* h_bt = host_block_table;
     if (!h_bt && block_table) {
-        copied_block_table.assign(128, -1);
+        copied_block_table.assign(max_blocks_per_seq, -1);
         CUDA_CHECK(cudaMemcpy(copied_block_table.data(), block_table,
-                              128 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                              max_blocks_per_seq * sizeof(int32_t), cudaMemcpyDeviceToHost));
         h_bt = copied_block_table.data();
     }
 
@@ -651,7 +654,7 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
         // Paged attention (decode kernel)
         kernels::paged_attention_decode(q_buf_, k_cache, v_cache, block_table,
                                         seq_lens,
-                                        ws2_, B, n_q, D, 128 /*max_blocks_per_seq*/,
+                                        ws2_, B, n_q, D, max_blocks_per_seq,
                                         sm_scale, l, cfg_.n_layer, n_kv, stream_);
 
         // Wo projection + residual

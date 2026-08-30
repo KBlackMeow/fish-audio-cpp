@@ -725,7 +725,11 @@ static int run_main(int argc, char* argv[]) {
     bm_cfg.n_layers   = dual_ar_cfg.n_layer;
     bm_cfg.n_heads    = dual_ar_cfg.n_local_heads;
     bm_cfg.head_dim   = dual_ar_cfg.head_dim;
-    bm_cfg.max_blocks = (max_tokens + prompt_context_len + 15) / 16 + 16;
+    bm_cfg.max_blocks_per_seq =
+        (dual_ar_cfg.max_seq_len + bm_cfg.block_size - 1) / bm_cfg.block_size;
+    bm_cfg.max_blocks = std::min(
+        static_cast<size_t>((max_tokens + prompt_context_len + 15) / 16 + 16),
+        bm_cfg.max_blocks_per_seq);
 
     auto block_mgr = std::make_unique<fish::BlockManager>(bm_cfg, stream);
     block_mgr->init_gpu_memory();

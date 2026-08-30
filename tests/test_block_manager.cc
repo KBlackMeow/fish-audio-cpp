@@ -177,6 +177,30 @@ TEST_F(BlockManagerTest, OutOfBlocks) {
     EXPECT_EQ(seq2.block_table.size(), 2);
 }
 
+TEST_F(BlockManagerTest, DynamicallyExpandsBetweenRequests) {
+    BlockManager::Config cfg;
+    cfg.max_blocks = 4;
+    cfg.max_blocks_per_seq = 16;
+    cfg.n_layers = 2;
+    cfg.n_heads = 2;
+    cfg.head_dim = 4;
+    cfg.block_size = 2;
+
+    BlockManager bm(cfg, stream_);
+    bm.init_gpu_memory();
+    ASSERT_TRUE(bm.ensure_capacity(12));
+    EXPECT_EQ(bm.total_blocks(), 12);
+    EXPECT_EQ(bm.free_blocks(), 12);
+
+    Sequence seq;
+    ASSERT_TRUE(bm.allocate_blocks(seq, 10));
+    EXPECT_FALSE(bm.ensure_capacity(14));
+    bm.free_blocks(seq);
+    EXPECT_TRUE(bm.ensure_capacity(14));
+    EXPECT_EQ(bm.total_blocks(), 14);
+    EXPECT_FALSE(bm.ensure_capacity(17));
+}
+
 TEST_F(BlockManagerTest, MultipleSequences) {
     BlockManager::Config cfg;
     cfg.max_blocks = 12;

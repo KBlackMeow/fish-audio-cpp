@@ -26,6 +26,7 @@ public:
         int n_heads = 32;
         int head_dim = 64;
         size_t max_blocks = 1024; // total physical blocks in GPU pool
+        size_t max_blocks_per_seq = 2048;
     };
 
     BlockManager(const Config& cfg, cudaStream_t stream);
@@ -33,6 +34,10 @@ public:
 
     // Initialize GPU memory pools (allocate k_cache and v_cache)
     void init_gpu_memory();
+
+    // Grow the KV cache between requests. Existing cache contents are discarded,
+    // so expansion is only allowed while every block is free.
+    bool ensure_capacity(size_t required_blocks);
 
     // Allocate N blocks for a sequence (prefill).
     // Returns false if not enough free blocks.
@@ -58,6 +63,7 @@ public:
     // Available blocks
     size_t free_blocks() const { return free_list_.size(); }
     size_t total_blocks() const { return cfg_.max_blocks; }
+    size_t max_blocks_per_seq() const { return cfg_.max_blocks_per_seq; }
 
     const Config& config() const { return cfg_; }
 

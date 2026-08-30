@@ -73,6 +73,71 @@ std::vector<float> resample_linear(const std::vector<float>& in, int in_rate, in
     return out;
 }
 
+std::vector<float> time_stretch_impl(const std::vector<float>& samples,
+                                     int sample_rate,
+                                     float speed) {
+    if (speed < 0.5f || speed > 2.0f)
+        throw std::runtime_error("speed must be in [0.5, 2.0]");
+    if (samples.empty() || sample_rate <= 0 || std::abs(speed - 1.0f) < 1e-4f)
+        return samples;
+
+    // Waveform-similarity overlap-add. Correlation aligns neighbouring grains,
+    // changing duration without changing the playback sample rate (and pitch).
+    const int frame = std::max(64, sample_rate * 40 / 1000);       // 40 ms
+    const int overlap = std::max(16, sample_rate * 10 / 1000);     // 10 ms
+    const int synthesis_hop = frame - overlap;
+    const double analysis_hop = synthesis_hop * static_cast<double>(speed);
+    const int search = std::max(8, sample_rate * 8 / 1000);        // +/- 8 ms
+    if (samples.size() <= static_cast<size_t>(frame))
+        return resample_linear(samples, sample_rate,
+                               std::max(1, static_cast<int>(sample_rate / speed)));
+
+    const size_t estimated = static_cast<size_t>(samples.size() / speed) + frame * 2;
+    std::vector<float> output(estimated, 0.0f);
+    std::copy(samples.begin(), samples.begin() + frame, output.begin());
+    size_t written_end = frame;
+    double analysis_pos = analysis_hop;
+    size_t output_pos = synthesis_hop;
+
+    while (analysis_pos + frame < samples.size() && output_pos + frame < output.size()) {
+        const int expected = static_cast<int>(std::llround(analysis_pos));
+        const int min_pos = std::max(0, expected - search);
+        const int max_pos = std::min(
+            static_cast<int>(samples.size()) - frame, expected + search);
+        int best_pos = expected;
+        double best_score = -2.0;
+        for (int candidate = min_pos; candidate <= max_pos; candidate += 4) {
+            double dot = 0.0, old_energy = 1e-12, new_energy = 1e-12;
+            for (int i = 0; i < overlap; i += 4) {
+                const double old_sample = output[output_pos + i];
+                const double new_sample = samples[candidate + i];
+                dot += old_sample * new_sample;
+                old_energy += old_sample * old_sample;
+                new_energy += new_sample * new_sample;
+            }
+            const double score = dot / std::sqrt(old_energy * new_energy);
+            if (score > best_score) {
+                best_score = score;
+                best_pos = candidate;
+            }
+        }
+
+        for (int i = 0; i < overlap; ++i) {
+            const float blend = static_cast<float>(i) / overlap;
+            output[output_pos + i] = output[output_pos + i] * (1.0f - blend) +
+                                     samples[best_pos + i] * blend;
+        }
+        std::copy(samples.begin() + best_pos + overlap,
+                  samples.begin() + best_pos + frame,
+                  output.begin() + output_pos + overlap);
+        written_end = output_pos + frame;
+        output_pos += synthesis_hop;
+        analysis_pos += analysis_hop;
+    }
+    output.resize(written_end);
+    return output;
+}
+
 DecodedAudio decode_wav_bytes(const std::string& bytes, int target_rate) {
     if (!is_wav_bytes(bytes))
         throw std::runtime_error("Reference audio is not a WAV file");
@@ -166,6 +231,12 @@ DecodedAudio decode_pcm_f32_bytes(const std::string& bytes, int sample_rate) {
 }
 
 }  // namespace
+
+std::vector<float> time_stretch(const std::vector<float>& samples,
+                                int sample_rate,
+                                float speed) {
+    return time_stretch_impl(samples, sample_rate, speed);
+}
 
 // Build a JSON error response body
 std::string error_json(const std::string& msg) {

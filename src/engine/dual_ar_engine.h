@@ -47,13 +47,15 @@ public:
                  int prompt_stride,
                  __half* k_cache, __half* v_cache,
                  const int32_t* block_table, const int32_t* seq_lens,
-                 __half* last_hidden_state, __half* hidden_states_for_fast);
+                 __half* last_hidden_state, __half* hidden_states_for_fast,
+                 int max_blocks_per_seq);
 
     void decode_step(const __half* input_embed, int batch_size, int seq_len,
                      __half* k_cache, __half* v_cache,
                      const int32_t* block_table, const int32_t* seq_lens,
                      __half* output_embed, __half* fast_hidden,
-                     const int32_t* host_block_table = nullptr);
+                     const int32_t* host_block_table,
+                     int max_blocks_per_seq);
 
     void get_logits(const __half* hidden_state, __half* logits, int batch_size);
     bool supports_compact_semantic_logits() const { return !use_int8_; }

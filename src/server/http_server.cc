@@ -7,7 +7,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <random>
+#include <sstream>
 
 namespace fish {
 
@@ -52,6 +54,22 @@ double elapsed_ms(const std::chrono::steady_clock::time_point& start) {
 
 namespace detail {
 
+namespace {
+constexpr double kMaxReferenceSeconds = 30.0;
+}
+
+void validate_reference_duration(const routes::DecodedAudio& audio) {
+    if (audio.sample_rate <= 0) return;
+    const double seconds = static_cast<double>(audio.samples.size()) / audio.sample_rate;
+    if (seconds <= kMaxReferenceSeconds) return;
+
+    std::ostringstream message;
+    message << std::fixed << std::setprecision(1)
+            << "参考音频过长：当前 " << seconds
+            << " 秒，最大允许 " << kMaxReferenceSeconds << " 秒。请截取后重试。";
+    throw std::runtime_error(message.str());
+}
+
 nlohmann::json parse_request_body(const httplib::Request& req, bool* msgpack) {
     const std::string content_type = req.get_header_value("Content-Type");
     *msgpack = content_type.find("application/msgpack") != std::string::npos ||
@@ -83,7 +101,10 @@ void append_reference(CompatibleTTSRequest& out,
                       const std::string& text,
                       int sample_rate,
                       const std::string& format = "auto") {
-    out.references.push_back(routes::decode_audio_bytes(bytes, sample_rate, sample_rate, format));
+    routes::DecodedAudio audio =
+        routes::decode_audio_bytes(bytes, sample_rate, sample_rate, format);
+    validate_reference_duration(audio);
+    out.references.push_back(std::move(audio));
     out.reference_texts.push_back(text);
 }
 
@@ -125,6 +146,7 @@ CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
     out.top_p = body.value("top_p", 0.8f);
     out.repetition_penalty = body.value("repetition_penalty", 1.1f);
     out.temperature = body.value("temperature", 0.8f);
+    out.speed = body.value("speed", 1.0f);
     out.top_k = body.value("top_k", 50);
     out.seed = compatible_seed(body);
     out.streaming = body.value("streaming", false);
@@ -153,6 +175,7 @@ CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
     if (out.max_new_tokens == 0) out.max_new_tokens = 4096;
     if (out.top_p < 0.1f || out.top_p > 1.0f) throw std::runtime_error("top_p must be in [0.1, 1.0]");
     if (out.temperature < 0.1f || out.temperature > 1.0f) throw std::runtime_error("temperature must be in [0.1, 1.0]");
+    if (out.speed < 0.5f || out.speed > 2.0f) throw std::runtime_error("speed must be in [0.5, 2.0]");
     if (out.repetition_penalty < 0.9f || out.repetition_penalty > 2.0f)
         throw std::runtime_error("repetition_penalty must be in [0.9, 2.0]");
     if (out.upstream_response && (out.chunk_length < 100 || out.chunk_length > 1000))
@@ -298,6 +321,8 @@ void HttpServer::start() {
                 res.set_content(routes::error_json("Inference produced no audio"), "application/json");
                 return;
             }
+            result.audio_samples = routes::time_stretch(
+                result.audio_samples, result.sample_rate, parsed.speed);
 
             const auto encode_start = std::chrono::steady_clock::now();
             if (parsed.upstream_response) {
@@ -461,6 +486,9 @@ void HttpServer::start() {
             float tp       = body.value("top_p", 0.9f);
             int top_k      = body.value("top_k", 50);
             int seed       = body.value("seed", 42);
+            float speed    = body.value("speed", 1.0f);
+            if (speed < 0.5f || speed > 2.0f)
+                throw std::runtime_error("speed must be in [0.5, 2.0]");
             std::string response_format =
                 body.value("response_format", body.value("format", std::string("wav")));
             std::string ref_audio_format = body.value("ref_audio_format", std::string("auto"));
@@ -469,6 +497,7 @@ void HttpServer::start() {
             const auto ref_decode_start = std::chrono::steady_clock::now();
             routes::DecodedAudio ref_audio = routes::decode_audio_base64(
                 ref_audio_b64, pipeline_->sample_rate(), ref_sample_rate, ref_audio_format);
+            detail::validate_reference_duration(ref_audio);
             const double ref_decode_ms = elapsed_ms(ref_decode_start);
 
             spdlog::info("TTS with-ref: '{}' ref_text='{}' ref_format={} ref_samples={}",
@@ -489,6 +518,8 @@ void HttpServer::start() {
                 res.set_content(routes::error_json("Inference produced no audio"), "application/json");
                 return;
             }
+            result.audio_samples = routes::time_stretch(
+                result.audio_samples, result.sample_rate, speed);
 
             nlohmann::json resp;
             const auto encode_start = std::chrono::steady_clock::now();
@@ -554,6 +585,7 @@ void HttpServer::start() {
             const auto ref_decode_start = std::chrono::steady_clock::now();
             routes::DecodedAudio ref_audio = routes::decode_audio_base64(
                 ref_audio_b64, pipeline_->sample_rate(), ref_sample_rate, ref_audio_format);
+            detail::validate_reference_duration(ref_audio);
             const double ref_decode_ms = elapsed_ms(ref_decode_start);
 
             spdlog::info("TTS with-ref stream: '{}' ref_text='{}' ref_format={} ref_samples={}",

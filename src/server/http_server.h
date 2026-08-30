@@ -23,6 +23,7 @@ struct CompatibleTTSRequest {
     float top_p = 0.8f;
     float repetition_penalty = 1.1f;
     float temperature = 0.8f;
+    float speed = 1.0f;
     int top_k = 50;
     int seed = 0;
     bool streaming = false;
@@ -39,6 +40,7 @@ nlohmann::json parse_request_body(const httplib::Request& req, bool* msgpack);
 CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
                                           bool msgpack,
                                           int sample_rate);
+void validate_reference_duration(const routes::DecodedAudio& audio);
 
 }  // namespace detail
 
