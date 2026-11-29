@@ -209,6 +209,7 @@ add_executable(test_fish
   tests/test_integration.cc
   tests/test_model_loader.cc
   tests/test_http_server_compat.cc
+  tests/test_stream_schedule.cc
 )
 target_link_libraries(test_fish PRIVATE fish_core GTest::gtest GTest::gtest_main)
 if(WIN32)

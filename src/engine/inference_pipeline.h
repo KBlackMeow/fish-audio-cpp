@@ -206,7 +206,9 @@ private:
         // to give the DAC decoder real left context for the first new frames of
         // this chunk. Not re-emitted as audio.
         const std::vector<int32_t>* dac_seed_codes = nullptr,
-        int dac_seed_frames = 0
+        int dac_seed_frames = 0,
+        // Send smaller first audio chunks (see engine/stream_schedule.h).
+        bool fast_audio_start = false
     );
     std::unique_ptr<DualAREngine> dual_ar_;
     std::unique_ptr<DACEngine> dac_;

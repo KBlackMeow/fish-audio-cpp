@@ -1,5 +1,6 @@
 // src/engine/inference_pipeline.cc
 #include "engine/inference_pipeline.h"
+#include "engine/stream_schedule.h"
 #include "kernels/kernels.h"
 #include "utils/cuda_utils.h"
 #include <spdlog/spdlog.h>
@@ -318,8 +319,11 @@ void append_code_frames(
 // Audio chunking for streaming is handled by the caller.
 class IncrementalAudioStreamer {
 public:
-    IncrementalAudioStreamer(DACEngine* dac, int num_codebooks, TTSProfiling* profiling)
-        : dac_(dac), num_codebooks_(num_codebooks), profiling_(profiling) {
+    // fast_start: send smaller first chunks so that playback can begin sooner.
+    IncrementalAudioStreamer(DACEngine* dac, int num_codebooks, TTSProfiling* profiling,
+                             bool fast_start = false)
+        : dac_(dac), num_codebooks_(num_codebooks), profiling_(profiling),
+          fast_start_(fast_start) {
         samples_per_frame_ = dac_->config().hop_length() * 4;
         crossfade_samples_ = std::max(1, dac_->config().sample_rate / 100);  // 10 ms
     }
@@ -385,10 +389,6 @@ public:
     }
 
 private:
-    static constexpr int kEmitFrames = 24;
-    static constexpr int kLeftContextFrames = 8;
-    static constexpr int kRightContextFrames = 8;
-
     void emit_chunk(
         const float* samples,
         int count,
@@ -412,15 +412,12 @@ private:
     ) {
         const int total_frames = static_cast<int>(frame_major_codes_.size()) / num_codebooks_;
         while (emitted_frames_ < total_frames) {
-            const int remaining = total_frames - emitted_frames_;
-            const int emit_frames = std::min(kEmitFrames, remaining);
-            if (!flush && remaining < kEmitFrames + kRightContextFrames) return;
-
-            const int window_start = std::max(0, emitted_frames_ - kLeftContextFrames);
-            const int window_end = flush
-                ? total_frames
-                : emitted_frames_ + emit_frames + kRightContextFrames;
-            const int window_frames = window_end - window_start;
+            const auto window = next_stream_window(
+                emitted_frames_, total_frames, windows_decoded_, fast_start_, flush);
+            if (!window) return;
+            const int emit_frames = window->emit_frames;
+            const int window_start = window->window_start;
+            const int window_frames = window->window_end - window_start;
             std::vector<int32_t> window_codes(
                 static_cast<std::size_t>(num_codebooks_) * window_frames);
             for (int cb = 0; cb < num_codebooks_; ++cb) {
@@ -432,6 +429,7 @@ private:
 
             std::vector<float> window_audio;
             decode_window(window_codes.data(), window_frames, window_audio);
+            ++windows_decoded_;
             if (profiling_) profiling_->streamed_dac_calls += 1;
 
             const int sample_offset = (emitted_frames_ - window_start) * samples_per_frame_;
@@ -497,6 +495,8 @@ private:
     DACEngine* dac_;
     int num_codebooks_;
     TTSProfiling* profiling_;
+    bool fast_start_ = false;
+    int windows_decoded_ = 0;
     int samples_per_frame_ = 0;
     int32_t* d_codes_ = nullptr;
     float* d_audio_ = nullptr;
@@ -1061,7 +1061,8 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     float repetition_penalty,
     StreamCallback callback,
     const std::vector<int32_t>* dac_seed_codes,
-    int dac_seed_frames
+    int dac_seed_frames,
+    bool fast_audio_start
 ) {
     const auto total_start = Clock::now();
     TTSProfiling profiling;
@@ -1148,7 +1149,8 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
 
     std::vector<int32_t> generated;
     bool cancelled = false;
-    IncrementalAudioStreamer audio_streamer(dac_.get(), num_codebooks, &profiling);
+    IncrementalAudioStreamer audio_streamer(dac_.get(), num_codebooks, &profiling,
+                                            fast_audio_start);
     if (dac_seed_codes && dac_seed_frames > 0) {
         audio_streamer.seed_history(*dac_seed_codes, dac_seed_frames);
     }
@@ -1456,7 +1458,9 @@ TTSOutput InferencePipeline::run_chunked_streaming(
             req.repetition_penalty,
             callback,
             dac_seed_frames > 0 ? &dac_seed_codes : nullptr,
-            dac_seed_frames);
+            dac_seed_frames,
+            // Only until the client has received its first audio.
+            aggregate.profiling.streamed_audio_chunks == 0);
 
         aggregate.audio_samples.insert(
             aggregate.audio_samples.end(),
