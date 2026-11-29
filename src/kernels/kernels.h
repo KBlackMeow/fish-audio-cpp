@@ -203,6 +203,26 @@ void sample_top_k_top_p_semantic_eos(
     cudaStream_t stream = 0
 );
 
+// Resample out_tokens at high temperature only when its current semantic token
+// appears in the semantic/RAS history window. The output may alias the input.
+void sample_top_k_top_p_semantic_eos_if_repeated(
+    const __half* logits,
+    int32_t* out_tokens,
+    const int32_t* previous_tokens,
+    int batch_size,
+    int total_vocab_size,
+    int semantic_start,
+    int semantic_size,
+    int eos_id,
+    int semantic_end,
+    int win_size,
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t seed,
+    cudaStream_t stream = 0
+);
+
 // Compact layout: [semantic_size contiguous logits, one EOS logit].
 void sample_top_k_top_p_semantic_eos_compact(
     const __half* logits,

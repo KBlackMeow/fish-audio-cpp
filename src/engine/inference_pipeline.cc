@@ -799,7 +799,6 @@ TTSOutput InferencePipeline::run_streaming(
     int32_t* d_codebook_tokens_next;
     int32_t* d_sem_current;
     int32_t* d_sem_next;
-    int32_t* d_sem_high;
     int32_t* d_sem_history;
     int32_t* d_generated_tokens;
     CUDA_CHECK(cudaMalloc(&d_logits,          vocab_size * sizeof(__half)));
@@ -811,7 +810,6 @@ TTSOutput InferencePipeline::run_streaming(
     CUDA_CHECK(cudaMalloc(&d_codebook_tokens_next, num_codebooks * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_sem_current,      sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_sem_next,         sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_sem_high,         sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_sem_history,      5 * RAS_WIN_SIZE * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_generated_tokens,
                           static_cast<size_t>(max_new_tokens) * (1 + num_codebooks) * sizeof(int32_t)));
@@ -961,10 +959,15 @@ TTSOutput InferencePipeline::run_streaming(
         }
         sample_semantic_device(d_sem_next, temperature, top_p, top_k,
                                static_cast<uint64_t>(seed) + step + 1);
-        sample_semantic_device(d_sem_high, RAS_HIGH_TEMP, RAS_HIGH_TOP_P, top_k,
-                               static_cast<uint64_t>(seed) + step + 1 + 1000000);
-        kernels::ras_sample(d_sem_next, d_sem_high, d_sem_history,
-                            sem_start, sem_end, 1, RAS_WIN_SIZE, stream);
+        {
+            const auto sample_start = Clock::now();
+            kernels::sample_top_k_top_p_semantic_eos_if_repeated(
+                d_logits, d_sem_next, d_sem_history, 1, vocab_size,
+                sem_start, sem_range, eos_id, sem_end, RAS_WIN_SIZE,
+                RAS_HIGH_TEMP, RAS_HIGH_TOP_P, top_k,
+                static_cast<uint64_t>(seed) + step + 1 + 1000000, stream);
+            profiling.semantic_sample_ms += elapsed_ms(sample_start);
+        }
 
         // 4. Generate NEXT frame's codebooks from this hidden state
         gen_codebooks_device_sem(d_sem_next, d_codebook_tokens_next,
@@ -1026,7 +1029,6 @@ TTSOutput InferencePipeline::run_streaming(
         CUDA_CHECK(cudaFree(d_codebook_tokens_next));
         CUDA_CHECK(cudaFree(d_sem_current));
         CUDA_CHECK(cudaFree(d_sem_next));
-        CUDA_CHECK(cudaFree(d_sem_high));
         CUDA_CHECK(cudaFree(d_sem_history));
         CUDA_CHECK(cudaFree(d_generated_tokens));
         profiling.total_ms = elapsed_ms(total_start);
@@ -1096,7 +1098,6 @@ TTSOutput InferencePipeline::run_streaming(
     CUDA_CHECK(cudaFree(d_codebook_tokens_next));
     CUDA_CHECK(cudaFree(d_sem_current));
     CUDA_CHECK(cudaFree(d_sem_next));
-    CUDA_CHECK(cudaFree(d_sem_high));
     CUDA_CHECK(cudaFree(d_sem_history));
     CUDA_CHECK(cudaFree(d_generated_tokens));
     profiling.total_ms = elapsed_ms(total_start);

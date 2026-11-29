@@ -165,10 +165,37 @@ __global__ void sampling_semantic_eos_kernel(
     float top_p,
     int top_k,
     uint64_t seed,
-    bool compact_logits
+    bool compact_logits,
+    const int32_t* repeat_candidate,
+    const int32_t* previous_tokens,
+    int semantic_end,
+    int win_size
 ) {
     int b = blockIdx.x;
     int tid = threadIdx.x;
+
+    // Optional RAS guard. All threads in this block take the same branch.
+    // When the normal sample is not repeated, skip the expensive top-k scan.
+    __shared__ int should_resample;
+    if (repeat_candidate) {
+        if (tid == 0) {
+            const int32_t token = repeat_candidate[b];
+            should_resample = 0;
+            if (token >= semantic_start && token <= semantic_end) {
+                for (int w = 0; w < win_size && !should_resample; ++w) {
+                    for (int c = 0; c < 5; ++c) {
+                        if (previous_tokens[(b * 5 + c) * win_size + w] == token) {
+                            should_resample = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (!should_resample) return;
+    }
+
     const int sz = semantic_size + 1;
     const int actual_k = min(max(top_k, 1), sz);
     extern __shared__ unsigned char smem[];
@@ -413,7 +440,36 @@ void sample_top_k_top_p_semantic_eos(
     const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
     sampling_semantic_eos_kernel<<<batch_size, threads, shmem, stream>>>(
         logits, out_tokens, total_vocab_size, semantic_start, semantic_size, eos_id,
-        temperature, top_p, top_k, seed, false);
+        temperature, top_p, top_k, seed, false, nullptr, nullptr, 0, 0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sample_top_k_top_p_semantic_eos_if_repeated(
+    const __half* logits,
+    int32_t* out_tokens,
+    const int32_t* previous_tokens,
+    int batch_size,
+    int total_vocab_size,
+    int semantic_start,
+    int semantic_size,
+    int eos_id,
+    int semantic_end,
+    int win_size,
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t seed,
+    cudaStream_t stream
+) {
+    const int sz = semantic_size + 1;
+    if (sz <= 0 || win_size <= 0) return;
+    const int threads = 256;
+    const int actual_k = min(max(top_k, 1), sz);
+    const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
+    sampling_semantic_eos_kernel<<<batch_size, threads, shmem, stream>>>(
+        logits, out_tokens, total_vocab_size, semantic_start, semantic_size, eos_id,
+        temperature, top_p, top_k, seed, false,
+        out_tokens, previous_tokens, semantic_end, win_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -437,7 +493,7 @@ void sample_top_k_top_p_semantic_eos_compact(
     const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
     sampling_semantic_eos_kernel<<<batch_size, threads, shmem, stream>>>(
         logits, out_tokens, sz, semantic_start, semantic_size, eos_id,
-        temperature, top_p, top_k, seed, true);
+        temperature, top_p, top_k, seed, true, nullptr, nullptr, 0, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
