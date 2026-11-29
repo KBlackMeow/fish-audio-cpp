@@ -73,113 +73,11 @@ std::size_t hash_ref_audio(const float* samples, int count) {
     return hash;
 }
 
-void apply_repetition_penalty(std::vector<float>* logits,
-                              const std::vector<int32_t>& generated_semantics,
-                              int semantic_start,
-                              int semantic_end,
-                              int eos_id,
-                              float repetition_penalty) {
-    if (!logits || logits->empty()) return;
-    if (std::abs(repetition_penalty - 1.0f) < 1e-6f) return;
-
-    std::vector<char> seen(logits->size(), 0);
-    for (int32_t token : generated_semantics) {
-        int local_idx = -1;
-        if (token >= semantic_start && token <= semantic_end) {
-            local_idx = token - semantic_start;
-        } else if (token == eos_id) {
-            local_idx = static_cast<int>(logits->size()) - 1;
-        }
-        if (local_idx < 0 || local_idx >= static_cast<int>(logits->size()) || seen[local_idx]) {
-            continue;
-        }
-        seen[local_idx] = 1;
-        float& logit = (*logits)[local_idx];
-        if (logit < 0.0f) logit *= repetition_penalty;
-        else logit /= repetition_penalty;
-    }
-}
-
-int32_t sample_semantic_with_penalty(const std::vector<float>& raw_logits,
-                                     const std::vector<int32_t>& generated_semantics,
-                                     int semantic_start,
-                                     int semantic_size,
-                                     int eos_id,
-                                     float temperature,
-                                     float top_p,
-                                     int top_k,
-                                     uint64_t seed,
-                                     float repetition_penalty,
-                                     bool compact_logits) {
-    std::vector<float> logits;
-    logits.reserve(static_cast<std::size_t>(semantic_size) + 1);
-    if (compact_logits) {
-        logits = raw_logits;
-    } else {
-        for (int i = 0; i < semantic_size; ++i) {
-            logits.push_back(raw_logits[semantic_start + i]);
-        }
-        logits.push_back(raw_logits[eos_id]);
-    }
-
-    apply_repetition_penalty(&logits, generated_semantics, semantic_start,
-                             semantic_start + semantic_size - 1,
-                             eos_id, repetition_penalty);
-
-    const int sz = static_cast<int>(logits.size());
-    std::vector<int> sorted_idx(sz);
-    std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
-    std::sort(sorted_idx.begin(), sorted_idx.end(),
-              [&](int a, int b) { return logits[a] > logits[b]; });
-
-    std::vector<float> sorted_probs(sz);
-    float max_l = -1e30f;
-    for (int i = 0; i < sz; ++i) {
-        sorted_probs[i] = logits[sorted_idx[i]];
-        max_l = std::max(max_l, sorted_probs[i]);
-    }
-    float sum_e = 0.0f;
-    for (int i = 0; i < sz; ++i) {
-        sorted_probs[i] = std::exp(sorted_probs[i] - max_l);
-        sum_e += sorted_probs[i];
-    }
-    const float inv_sum = 1.0f / std::max(sum_e, 1e-20f);
-    for (float& value : sorted_probs) value *= inv_sum;
-
-    std::vector<char> to_remove(sz, 1);
-    const int actual_k = std::min(std::max(top_k, 1), sz);
-    float cumsum = 0.0f;
-    for (int i = 0; i < sz; ++i) {
-        cumsum += sorted_probs[i];
-        if (i >= actual_k || (i > 0 && cumsum > top_p)) break;
-        to_remove[sorted_idx[i]] = 0;
-    }
-
-    const float inv_temp = 1.0f / std::max(temperature, 1e-5f);
-    max_l = -1e30f;
-    for (int i = 0; i < sz; ++i) {
-        if (to_remove[i]) logits[i] = -1e30f;
-        else logits[i] *= inv_temp;
-        max_l = std::max(max_l, logits[i]);
-    }
-
-    sum_e = 0.0f;
-    for (int i = 0; i < sz; ++i) {
-        logits[i] = std::exp(logits[i] - max_l);
-        sum_e += logits[i];
-    }
-    const float inv_final_sum = 1.0f / std::max(sum_e, 1e-20f);
-    for (float& value : logits) value *= inv_final_sum;
-
+// The same draw std::mt19937_64(seed) has always produced for semantic sampling.
+float uniform_draw(uint64_t seed) {
     std::mt19937_64 gen(seed);
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    const float r = dist(gen);
-    float acc = 0.0f;
-    for (int i = 0; i < sz; ++i) {
-        acc += logits[i];
-        if (r < acc) return i == sz - 1 ? eos_id : (semantic_start + i);
-    }
-    return semantic_start;
+    return dist(gen);
 }
 
 std::size_t utf8_prefix_len(std::string_view text, std::size_t max_bytes) {
@@ -1254,32 +1152,27 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     if (dac_seed_codes && dac_seed_frames > 0) {
         audio_streamer.seed_history(*dac_seed_codes, dac_seed_frames);
     }
+    // A frame is [semantic token, codebook 0 .. num_codebooks-1]. Two buffers
+    // alternate between "being decoded" and "being sampled".
+    const int frame_size = num_codebooks + 1;
     __half* d_logits;
-    int32_t* d_tokens;
     __half* d_codebook_logits;
     __half* d_embed;
-    int32_t* d_codebook_tokens;
+    int32_t* d_frame;
+    int32_t* d_next_frame;
+    uint8_t* d_seen;  // semantic candidates already generated (repetition penalty)
     CUDA_CHECK(cudaMalloc(&d_logits,          semantic_logits_size * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_tokens,          2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_codebook_logits, dual_ar_->config().codebook_size * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_embed,           dim * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_codebook_tokens, num_codebooks * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_frame,           frame_size * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_next_frame,      frame_size * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_seen,            sem_range + 1));
+    CUDA_CHECK(cudaMemsetAsync(d_seen, 0, sem_range + 1, stream));
 
-    int32_t h_sample_token = 0;
-    int32_t h_high_sample_token = 0;
-    std::vector<int32_t> generated_semantics;
-    std::vector<__half> h_semantic_logits_fp16;
-    std::vector<float> h_semantic_logits;
-
-    auto sample_range = [&](int sz, int id_start, float temp, float tp, int tk, uint64_t rng) -> int32_t {
-        const auto sample_start = Clock::now();
-        kernels::sample_top_k_top_p_range(
-            d_codebook_logits, d_tokens, 1, dual_ar_->config().codebook_size,
-            id_start, sz, temp, tp, tk, rng, stream);
-        CUDA_CHECK(cudaMemcpy(&h_sample_token, d_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        profiling.codebook_sample_ms += elapsed_ms(sample_start);
-        return h_sample_token;
-    };
+    std::vector<int32_t> h_frame(frame_size);
+    const bool use_penalty = std::abs(repetition_penalty - 1.0f) >= 1e-6f;
+    static constexpr float RAS_HIGH_TEMP = 1.0f, RAS_HIGH_TOP_P = 0.9f;
+    std::vector<int32_t> sem_history(kernels::kRasWindow, -1);
 
     auto sample_range_device = [&](int32_t* out_token, int sz, int id_start,
                                    float temp, float tp, int tk, uint64_t rng) {
@@ -1290,33 +1183,49 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         profiling.codebook_sample_ms += elapsed_ms(sample_start);
     };
 
-    auto sample_semantic = [&](float temp, float tp, int tk, uint64_t rng) -> int32_t {
+    // Samples the next semantic token into d_out. A token found in sem_history
+    // is resampled at high temperature (RAS).
+    auto sample_semantic = [&](int32_t* d_out, uint64_t rng, int32_t mark_seen) {
         const auto sample_start = Clock::now();
-        if (std::abs(repetition_penalty - 1.0f) < 1e-6f) {
-            if (compact_semantic_logits) {
-                kernels::sample_top_k_top_p_semantic_eos_compact(
-                    d_logits, d_tokens, 1, sem_start, sem_range, eos_id,
-                    temp, tp, tk, rng, stream);
-            } else {
-                kernels::sample_top_k_top_p_semantic_eos(
-                    d_logits, d_tokens, 1, vocab_size, sem_start, sem_range, eos_id,
-                    temp, tp, tk, rng, stream);
-            }
-            CUDA_CHECK(cudaMemcpy(&h_sample_token, d_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        const uint64_t repeat_rng = rng + 1000000;
+        if (use_penalty) {
+            kernels::PenalizedSampling params{};
+            params.repetition_penalty = repetition_penalty;
+            params.temperature = temperature;
+            params.top_p = top_p;
+            params.top_k = top_k;
+            params.uniform = uniform_draw(rng);
+            params.repeat_temperature = RAS_HIGH_TEMP;
+            params.repeat_top_p = RAS_HIGH_TOP_P;
+            params.repeat_uniform = uniform_draw(repeat_rng);
+            std::copy(sem_history.begin(), sem_history.end(), params.window);
+            params.mark_seen = mark_seen;
+            kernels::sample_semantic_penalized(
+                d_logits, d_out, d_seen, compact_semantic_logits, sem_start, sem_range,
+                eos_id, params, stream);
         } else {
-            h_semantic_logits_fp16.resize(semantic_logits_size);
-            h_semantic_logits.resize(semantic_logits_size);
-            CUDA_CHECK(cudaMemcpy(h_semantic_logits_fp16.data(), d_logits,
-                                  semantic_logits_size * sizeof(__half), cudaMemcpyDeviceToHost));
-            for (int i = 0; i < semantic_logits_size; ++i) {
-                h_semantic_logits[i] = __half2float(h_semantic_logits_fp16[i]);
+            auto sample = [&](float temp, float tp, uint64_t seed_value) {
+                if (compact_semantic_logits) {
+                    kernels::sample_top_k_top_p_semantic_eos_compact(
+                        d_logits, d_out, 1, sem_start, sem_range, eos_id,
+                        temp, tp, top_k, seed_value, stream);
+                } else {
+                    kernels::sample_top_k_top_p_semantic_eos(
+                        d_logits, d_out, 1, vocab_size, sem_start, sem_range, eos_id,
+                        temp, tp, top_k, seed_value, stream);
+                }
+            };
+            sample(temperature, top_p, rng);
+            int32_t token = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&token, d_out, sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (token >= sem_start && token <= sem_end &&
+                std::find(sem_history.begin(), sem_history.end(), token) != sem_history.end()) {
+                sample(RAS_HIGH_TEMP, RAS_HIGH_TOP_P, repeat_rng);
             }
-            h_sample_token = sample_semantic_with_penalty(
-                h_semantic_logits, generated_semantics, sem_start, sem_range, eos_id,
-                temp, tp, tk, rng, repetition_penalty, compact_semantic_logits);
         }
         profiling.semantic_sample_ms += elapsed_ms(sample_start);
-        return h_sample_token;
     };
 
     {
@@ -1327,59 +1236,58 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
             dual_ar_->get_logits(d_hidden, d_logits, 1);
         profiling.decode_logits_ms += elapsed_ms(logits_start);
     }
-    int32_t sem = sample_semantic(temperature, top_p, top_k, static_cast<uint64_t>(seed));
-    spdlog::info("  Prefill → first sem token: {}", sem);
-    if (sem == eos_id) { spdlog::info("  EOS after prefill"); goto prompt_decode_done; }
 
     {
-    int cb_size = dual_ar_->config().codebook_size;
-    int sem_begin = dual_ar_->config().semantic_begin_id;
-    auto gen_codebooks = [&](int32_t cur_sem, uint64_t base_rng, std::vector<int32_t>& out_cbs, float cbt, float cbp, int cbk) {
+    const int cb_size = dual_ar_->config().codebook_size;
+    const int sem_begin = dual_ar_->config().semantic_begin_id;
+
+    // Fills the codebooks of d_target from its semantic token and d_hidden,
+    // then reads the whole frame back: the only host sync per decoded frame.
+    auto finish_frame = [&](int32_t* d_target, uint64_t base_rng) {
         const auto cb_start = Clock::now();
-        out_cbs.resize(num_codebooks);
+        kernels::semantic_to_codebook0(d_target, d_target + 1, sem_begin, cb_size, 1, stream);
         dual_ar_->fast_codebook_decode(d_hidden, nullptr, d_codebook_logits, 1, 0, 0, false);
-        out_cbs[0] = std::max(0, std::min(cb_size - 1, cur_sem - sem_begin));
-        CUDA_CHECK(cudaMemcpyAsync(d_codebook_tokens, out_cbs.data(),
-                                   sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         for (int cb = 1; cb < num_codebooks; cb++) {
+            // d_target + cb holds codebook cb-1, the previous token.
             dual_ar_->fast_codebook_decode_device(d_hidden, nullptr, d_codebook_logits,
-                                                  1, cb, d_codebook_tokens + (cb - 1));
-            sample_range_device(d_codebook_tokens + cb, cb_size, 0,
-                                cbt, cbp, cbk, base_rng + cb);
+                                                  1, cb, d_target + cb);
+            sample_range_device(d_target + 1 + cb, cb_size, 0,
+                                temperature, top_p, top_k, base_rng + cb);
         }
-        CUDA_CHECK(cudaMemcpy(out_cbs.data(), d_codebook_tokens,
-                              num_codebooks * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(h_frame.data(), d_target, frame_size * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         profiling.codebook_decode_ms += elapsed_ms(cb_start);
     };
 
-    std::vector<int32_t> curr_cbs;
-    gen_codebooks(sem, static_cast<uint64_t>(seed), curr_cbs, temperature, top_p, top_k);
-
-    static constexpr int RAS_WIN_SIZE = 10;
-    static constexpr float RAS_HIGH_TEMP = 1.0f, RAS_HIGH_TOP_P = 0.9f;
-    std::vector<int32_t> sem_history(RAS_WIN_SIZE, -1);
+    sample_semantic(d_frame, static_cast<uint64_t>(seed), -1);
+    finish_frame(d_frame, static_cast<uint64_t>(seed));
+    int32_t sem = h_frame[0];
+    std::vector<int32_t> curr_cbs(h_frame.begin() + 1, h_frame.end());
+    spdlog::info("  Prefill → first sem token: {}", sem);
+    const bool eos_after_prefill = sem == eos_id;
+    if (eos_after_prefill) spdlog::info("  EOS after prefill");
     sem_history[0] = sem;
 
     const auto ar_decode_start = Clock::now();
-    for (int step = 0; step < max_new_tokens; step++) {
+    for (int step = 0; !eos_after_prefill && step < max_new_tokens; step++) {
         if (callback.should_cancel && callback.should_cancel()) {
             cancelled = true;
             break;
         }
         const auto embed_start = Clock::now();
-        CUDA_CHECK(cudaMemcpyAsync(d_tokens, &sem, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        dual_ar_->embed_for_decode_device(d_tokens, d_codebook_tokens, d_embed, stream);
+        dual_ar_->embed_for_decode_device(d_frame, d_frame + 1, d_embed, stream);
         profiling.decode_embed_ms += elapsed_ms(embed_start);
         int32_t cur_seq_len = prompt_len + step + 1;
         const auto seq_start = Clock::now();
-        CUDA_CHECK(cudaMemcpy(d_seq_len, &cur_seq_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(d_seq_len, &cur_seq_len, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
         profiling.seq_update_ms += elapsed_ms(seq_start);
         const auto decode_start = Clock::now();
         dual_ar_->decode_step(d_embed, 1, prompt_len + step,
                               block_mgr_->k_cache(), block_mgr_->v_cache(),
                               d_block_table, d_seq_len, d_hidden, d_hidden,
-                              h_bt.data(), n_blocks);
+                              n_blocks);
         profiling.decode_step_ms += elapsed_ms(decode_start);
         {
             const auto logits_start = Clock::now();
@@ -1389,41 +1297,32 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
                 dual_ar_->get_logits(d_hidden, d_logits, 1);
             profiling.decode_logits_ms += elapsed_ms(logits_start);
         }
-        int32_t sem_normal = sample_semantic(temperature, top_p, top_k, static_cast<uint64_t>(seed) + step + 1);
-        bool is_sem = (sem_normal >= sem_start && sem_normal <= sem_end);
-        bool in_win = false;
-        if (is_sem) { for (int w = 0; w < RAS_WIN_SIZE; w++) if (sem_history[w] == sem_normal) { in_win = true; break; } }
-        int32_t sem_high = sem_normal;
-        if (is_sem && in_win) {
-            sem_high = sample_semantic(
-                RAS_HIGH_TEMP, RAS_HIGH_TOP_P, top_k,
-                static_cast<uint64_t>(seed) + step + 1 + 1000000);
-            h_high_sample_token = sem_high;
-        }
-        int32_t next_sem = (is_sem && in_win) ? sem_high : sem_normal;
-        std::vector<int32_t> next_cbs;
-        gen_codebooks(next_sem, static_cast<uint64_t>(seed) + (step + 1) * num_codebooks, next_cbs, temperature, top_p, top_k);
+        // The penalty set covers frames before the current one; `sem` joins it
+        // after this sample.
+        sample_semantic(d_next_frame, static_cast<uint64_t>(seed) + step + 1, sem);
+        finish_frame(d_next_frame, static_cast<uint64_t>(seed) + (step + 1) * num_codebooks);
+        const int32_t next_sem = h_frame[0];
         generated.push_back(sem);
-        generated_semantics.push_back(sem);
         for (auto c : curr_cbs) generated.push_back(c);
         if (callback.on_audio_chunk) {
             audio_streamer.push_frame(curr_cbs, callback.on_audio_chunk, total_start);
         }
         if (callback.on_progress) callback.on_progress(step, max_new_tokens);
         if (debug_inference && step < 5) {
-            spdlog::info("  step={} sem={} (normal={} high={}) cb0={} cb1={} cb_last={}",
-                         step, sem, sem_normal, sem_high, curr_cbs[0], curr_cbs[1],
+            spdlog::info("  step={} sem={} next_sem={} cb0={} cb1={} cb_last={}",
+                         step, sem, next_sem, curr_cbs[0], curr_cbs[1],
                          curr_cbs[num_codebooks - 1]);
         }
-        for (int w = 0; w < RAS_WIN_SIZE - 1; w++) sem_history[w] = sem_history[w + 1];
-        sem_history[RAS_WIN_SIZE - 1] = next_sem;
-        sem = next_sem; curr_cbs = std::move(next_cbs);
+        for (int w = 0; w < kernels::kRasWindow - 1; w++) sem_history[w] = sem_history[w + 1];
+        sem_history[kernels::kRasWindow - 1] = next_sem;
+        sem = next_sem;
+        curr_cbs.assign(h_frame.begin() + 1, h_frame.end());
+        std::swap(d_frame, d_next_frame);
         if (sem == eos_id) break;
     }
     profiling.ar_decode_ms = elapsed_ms(ar_decode_start);
     profiling.cancelled = cancelled;
     }
-    prompt_decode_done:
 
     int code_len = static_cast<int>(generated.size()) / (1 + num_codebooks);
     profiling.generated_frames = code_len;
@@ -1432,7 +1331,8 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         block_mgr_->free_blocks(seq);
         CUDA_CHECK(cudaFree(d_prompt)); CUDA_CHECK(cudaFree(d_block_table)); CUDA_CHECK(cudaFree(d_seq_len));
         CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_fast));
-        CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_tokens)); CUDA_CHECK(cudaFree(d_codebook_logits)); CUDA_CHECK(cudaFree(d_embed)); CUDA_CHECK(cudaFree(d_codebook_tokens));
+        CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_codebook_logits)); CUDA_CHECK(cudaFree(d_embed));
+        CUDA_CHECK(cudaFree(d_frame)); CUDA_CHECK(cudaFree(d_next_frame)); CUDA_CHECK(cudaFree(d_seen));
         profiling.total_ms = elapsed_ms(total_start);
         log_profiling_summary(profiling);
         return {std::vector<float>(), std::vector<int32_t>(), dac_->config().sample_rate, profiling};
@@ -1467,7 +1367,8 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     block_mgr_->free_blocks(seq);
     CUDA_CHECK(cudaFree(d_prompt)); CUDA_CHECK(cudaFree(d_block_table)); CUDA_CHECK(cudaFree(d_seq_len));
     CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_fast));
-    CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_tokens)); CUDA_CHECK(cudaFree(d_codebook_logits)); CUDA_CHECK(cudaFree(d_embed)); CUDA_CHECK(cudaFree(d_codebook_tokens));
+    CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_codebook_logits)); CUDA_CHECK(cudaFree(d_embed));
+    CUDA_CHECK(cudaFree(d_frame)); CUDA_CHECK(cudaFree(d_next_frame)); CUDA_CHECK(cudaFree(d_seen));
     profiling.total_ms = elapsed_ms(total_start);
     audio_result.profiling = profiling;
     log_profiling_summary(audio_result.profiling);

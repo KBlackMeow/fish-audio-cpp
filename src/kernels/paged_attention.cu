@@ -10,6 +10,13 @@ constexpr int BLOCK_SIZE = 16;   // tokens per physical block
 constexpr int WARP_SIZE = 32;
 constexpr int MAX_DIM = 128;     // max head_dim supported
 
+// One block per (batch, Q head). The sequence is split across the block's warps
+// (warp w takes tokens w, w + DECODE_WARPS, ...). Each warp runs an online
+// softmax over its own tokens, then the partial results are merged.
+constexpr int DECODE_WARPS = 16;
+constexpr int DECODE_TOKENS_PER_ROUND = 4;  // overlaps the K/V load latency
+constexpr int DIMS_PER_LANE = MAX_DIM / WARP_SIZE;
+
 __global__ void paged_attention_decode_kernel(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -25,87 +32,119 @@ __global__ void paged_attention_decode_kernel(
     int n_cache_layers,    // stride for layer dimension in K/V cache
     int n_kv_heads         // number of KV heads (≤ n_heads for GQA)
 ) {
-    int batch_idx = blockIdx.x;
-    int head_idx = blockIdx.y;  // Q head index (0..n_heads-1)
-    int lane_id = threadIdx.x;
+    __shared__ float warp_max[DECODE_WARPS];
+    __shared__ float warp_sum[DECODE_WARPS];
+    __shared__ float warp_acc[DECODE_WARPS][MAX_DIM];
 
-    int H = n_heads;
-    int KvH = n_kv_heads;
-    int D = head_dim;
-    int kv_head = (head_idx * n_kv_heads) / n_heads;  // GQA mapping
+    const int batch_idx = blockIdx.x;
+    const int head_idx = blockIdx.y;  // Q head index (0..n_heads-1)
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+
+    const int D = head_dim;
+    const int kv_head = (head_idx * n_kv_heads) / n_heads;  // GQA mapping
 
     // Guard against unsupported head_dim
     if (D > MAX_DIM) return;
 
-    int seq_len = seq_lens[batch_idx];
+    const int seq_len = seq_lens[batch_idx];
+    const size_t out_base = static_cast<size_t>(batch_idx * n_heads + head_idx) * D;
 
     // Guard against empty sequence (would produce NaN from 1.0/0.0)
     if (seq_len <= 0) {
-        int out_base = ((batch_idx * H + head_idx)) * D;
-        for (int d = lane_id; d < D; d += WARP_SIZE) {
-            output[out_base + d] = __float2half(0.0f);
-        }
+        if (tid < D) output[out_base + tid] = __float2half(0.0f);
         return;
     }
 
-    // Load Q for this (batch, head) into registers
-    // Q is [B, H, 1, D] → access as [B*H*D + head*D + d]
-    float q_val[MAX_DIM];
-    for (int d = lane_id; d < D; d += WARP_SIZE) {
-        int q_idx = ((batch_idx * H + head_idx)) * D + d;
-        q_val[d] = __half2float(q[q_idx]);
+    // Lane `lane` owns dimensions lane, lane + 32, ... (at most DIMS_PER_LANE)
+    float q_val[DIMS_PER_LANE];
+    float acc[DIMS_PER_LANE];
+    #pragma unroll
+    for (int i = 0; i < DIMS_PER_LANE; ++i) {
+        const int d = lane + i * WARP_SIZE;
+        q_val[i] = d < D ? __half2float(q[out_base + d]) : 0.0f;
+        acc[i] = 0.0f;
     }
-
     float local_max = -1e30f;
-    float local_sum_exp = 0.0f;
-    float local_acc[MAX_DIM] = {0.0f};
+    float local_sum = 0.0f;
 
-    int n_blocks = (seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    constexpr int round_stride = DECODE_WARPS * DECODE_TOKENS_PER_ROUND;
+    for (int first = warp; first < seq_len; first += round_stride) {
+        size_t row[DECODE_TOKENS_PER_ROUND];
+        float dot[DECODE_TOKENS_PER_ROUND];
+        float k_val[DECODE_TOKENS_PER_ROUND][DIMS_PER_LANE];
 
-    // Iterate over physical blocks in this sequence
-    for (int block_i = 0; block_i < n_blocks; block_i++) {
-        int phys_block = block_table[batch_idx * max_blocks_per_seq + block_i];
-        int tokens_in_block = min(BLOCK_SIZE, seq_len - block_i * BLOCK_SIZE);
-
-        for (int t = 0; t < tokens_in_block; t++) {
-            // Compute dot product: q[d] · k[phys_block][layer][head][t][d]
-            float dot = 0.0f;
-            for (int d = lane_id; d < D; d += WARP_SIZE) {
-                int k_idx = (((phys_block * n_cache_layers + layer_idx) * KvH + kv_head) * BLOCK_SIZE + t) * D + d;
-                dot += q_val[d] * __half2float(k_cache[k_idx]);
+        #pragma unroll
+        for (int r = 0; r < DECODE_TOKENS_PER_ROUND; ++r) {
+            const int t = first + r * DECODE_WARPS;
+            if (t >= seq_len) continue;
+            const int phys = block_table[batch_idx * max_blocks_per_seq + t / BLOCK_SIZE];
+            row[r] = (((static_cast<size_t>(phys) * n_cache_layers + layer_idx) * n_kv_heads
+                       + kv_head) * BLOCK_SIZE + t % BLOCK_SIZE) * D;
+            #pragma unroll
+            for (int i = 0; i < DIMS_PER_LANE; ++i) {
+                const int d = lane + i * WARP_SIZE;
+                k_val[r][i] = d < D ? __half2float(k_cache[row[r] + d]) : 0.0f;
             }
+        }
 
-            // Warp reduction for dot product
+        #pragma unroll
+        for (int r = 0; r < DECODE_TOKENS_PER_ROUND; ++r) {
+            float partial = 0.0f;
+            if (first + r * DECODE_WARPS < seq_len) {
+                #pragma unroll
+                for (int i = 0; i < DIMS_PER_LANE; ++i) partial += q_val[i] * k_val[r][i];
+            }
+            #pragma unroll
             for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-                dot += __shfl_down_sync(0xffffffff, dot, offset);
+                partial += __shfl_xor_sync(0xffffffff, partial, offset);
             }
+            dot[r] = partial;
+        }
 
-            // Broadcast dot to all lanes
-            dot = __shfl_sync(0xffffffff, dot, 0);
-
-            // Online softmax update
-            float score = dot * sm_scale;
-            float new_max = fmaxf(local_max, score);
-            float scale = expf(local_max - new_max);
-            float exp_score = expf(score - new_max);
-
-            local_sum_exp = local_sum_exp * scale + exp_score;
-
-            for (int d = lane_id; d < D; d += WARP_SIZE) {
-                int v_idx = (((phys_block * n_cache_layers + layer_idx) * KvH + kv_head) * BLOCK_SIZE + t) * D + d;
-                float v_val = __half2float(v_cache[v_idx]);
-                local_acc[d] = local_acc[d] * scale + exp_score * v_val;
+        #pragma unroll
+        for (int r = 0; r < DECODE_TOKENS_PER_ROUND; ++r) {
+            if (first + r * DECODE_WARPS >= seq_len) continue;
+            const float score = dot[r] * sm_scale;
+            const float new_max = fmaxf(local_max, score);
+            const float rescale = expf(local_max - new_max);
+            const float weight = expf(score - new_max);
+            local_sum = local_sum * rescale + weight;
+            #pragma unroll
+            for (int i = 0; i < DIMS_PER_LANE; ++i) {
+                const int d = lane + i * WARP_SIZE;
+                if (d < D) acc[i] = acc[i] * rescale + weight * __half2float(v_cache[row[r] + d]);
             }
-
             local_max = new_max;
         }
     }
 
-    // Write final output (each lane writes its own dimensions)
-    float inv_sum = 1.0f / local_sum_exp;
-    for (int d = lane_id; d < D; d += WARP_SIZE) {
-        int out_idx = ((batch_idx * H + head_idx)) * D + d;
-        output[out_idx] = __float2half(local_acc[d] * inv_sum);
+    // Merge: rescale every warp's partial softmax to the block-wide maximum.
+    if (lane == 0) {
+        warp_max[warp] = local_max;
+        warp_sum[warp] = local_sum;
+    }
+    __syncthreads();
+
+    float block_max = -1e30f;
+    for (int w = 0; w < DECODE_WARPS; ++w) block_max = fmaxf(block_max, warp_max[w]);
+    const float to_block = expf(local_max - block_max);  // 0 for warps without tokens
+    #pragma unroll
+    for (int i = 0; i < DIMS_PER_LANE; ++i) {
+        const int d = lane + i * WARP_SIZE;
+        if (d < D) warp_acc[warp][d] = acc[i] * to_block;
+    }
+    __syncthreads();
+
+    if (tid < D) {
+        float total = 0.0f;
+        float value = 0.0f;
+        for (int w = 0; w < DECODE_WARPS; ++w) {
+            total += warp_sum[w] * expf(warp_max[w] - block_max);
+            value += warp_acc[w][tid];
+        }
+        output[out_base + tid] = __float2half(value / total);
     }
 }
 
@@ -132,7 +171,7 @@ void paged_attention_decode(
     }
 
     dim3 grid(batch_size, n_heads);
-    paged_attention_decode_kernel<<<grid, WARP_SIZE, 0, stream>>>(
+    paged_attention_decode_kernel<<<grid, DECODE_WARPS * WARP_SIZE, 0, stream>>>(
         q,
         k_cache,
         v_cache,
@@ -147,6 +186,48 @@ void paged_attention_decode(
         n_cache_layers,
         n_kv_heads
     );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void paged_kv_write_kernel(
+    const __half* __restrict__ k,
+    const __half* __restrict__ v,
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    const int32_t* __restrict__ block_table,
+    int max_blocks, int start_pos, int T, int n_kv, int D,
+    int layer_idx, int n_cache_layers)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n_kv) * T * D) return;
+    const int d = static_cast<int>(idx % D);
+    const int token = static_cast<int>(idx / D);  // head * T + t
+    const int t = token % T;
+    const int head = token / T;
+    const int pos = start_pos + t;
+    const int block = pos / BLOCK_SIZE;
+    if (block >= max_blocks) return;
+    const int phys = block_table[block];
+    if (phys < 0) return;
+    const size_t dst = (((static_cast<size_t>(phys) * n_cache_layers + layer_idx) * n_kv + head)
+                        * BLOCK_SIZE + pos % BLOCK_SIZE) * D + d;
+    k_cache[dst] = k[idx];
+    v_cache[dst] = v[idx];
+}
+
+void paged_kv_write(
+    const __half* k, const __half* v, __half* k_cache, __half* v_cache,
+    const int32_t* block_table, int max_blocks_per_seq, int start_pos, int T,
+    int n_kv_heads, int head_dim, int layer_idx, int n_cache_layers,
+    cudaStream_t stream)
+{
+    const size_t total = static_cast<size_t>(n_kv_heads) * T * head_dim;
+    if (total == 0) return;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    paged_kv_write_kernel<<<blocks, threads, 0, stream>>>(
+        k, v, k_cache, v_cache, block_table, max_blocks_per_seq, start_pos, T,
+        n_kv_heads, head_dim, layer_idx, n_cache_layers);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -10,6 +10,9 @@
 #include <numeric>
 #include <random>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
 
 namespace fish::kernels {
 namespace {
@@ -1238,6 +1241,575 @@ TEST_F(KernelTest, SamplingWithTemperature) {
     EXPECT_EQ(token, 1);
 
     CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_tokens));
+}
+
+// ── Top-k sampling: exact-output and speed ──────────────────────────────────
+// Token ids produced for fixed inputs and seeds. Equal logits are common in
+// FP16, so the cases below also pin down which of the tied tokens wins.
+static std::vector<int32_t> run_sampling_cases() {
+    constexpr int kVocab = 4096, kTotal = 4300, kStart = 100, kEos = 5, kSeeds = 6;
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    __half* d_logits;
+    int32_t* d_tok;
+    CUDA_CHECK(cudaMalloc(&d_logits, 2 * kTotal * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_tok, 2 * sizeof(int32_t)));
+
+    std::vector<int32_t> result;
+    for (int pattern = 0; pattern < 4; ++pattern) {
+        std::vector<__half> h(2 * kTotal);
+        std::mt19937 gen(1234 + pattern);
+        for (int i = 0; i < 2 * kTotal; ++i) {
+            const uint32_t r = gen();
+            float v = 0.0f;
+            if (pattern == 0) v = (static_cast<int>(r % 20000) - 10000) / 1000.0f;
+            if (pattern == 1) v = static_cast<float>(static_cast<int>(r % 3) - 1);  // heavy ties
+            if (pattern == 2) v = (r % 1500 == 0) ? (r % 7) * 0.5f : -INFINITY;     // few finite
+            if (pattern == 3) v = (r % 2) ? 0.0f : -0.0f;                           // signed zeros
+            h[i] = to_half(v);
+        }
+        CUDA_CHECK(cudaMemcpy(d_logits, h.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        auto collect = [&](int n) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t t[2];
+            CUDA_CHECK(cudaMemcpy(t, d_tok, n * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            result.insert(result.end(), t, t + n);
+        };
+        for (int seed = 0; seed < kSeeds; ++seed) {
+            sample_top_k_top_p_range(d_logits, d_tok, 2, kTotal, kStart, kVocab,
+                                     0.8f, 0.9f, 50, 1000 + seed, stream);
+            collect(2);
+            sample_top_k_top_p_range(d_logits, d_tok, 1, kTotal, 0, kVocab,
+                                     1.0f, 1.0f, 7, 2000 + seed, stream);
+            collect(1);
+            sample_top_k_top_p_semantic_eos(d_logits, d_tok, 2, kTotal, kStart, kVocab, kEos,
+                                            1.0f, 1.0f, 50, 3000 + seed, stream);
+            collect(2);
+            sample_top_k_top_p_semantic_eos_compact(d_logits, d_tok, 1, kStart, kVocab, kEos,
+                                                    0.7f, 0.95f, 30, 4000 + seed, stream);
+            collect(1);
+        }
+    }
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_tok));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return result;
+}
+
+TEST_F(KernelTest, TopKSamplingOutputIsUnchanged) {
+    const std::vector<int32_t> expected = {
+        3405, 1090, 3251, 1755, 3035, 528, 3637, 2013, 4064, 3405, 1623, 528,
+        2759, 1022, 3312, 2861, 1623, 144, 3251, 4173, 437, 659, 4172, 2248,
+        3937, 406, 3312, 400, 3973, 1250, 437, 967, 437, 532, 3035, 2650,
+        196, 4036, 3584, 884, 3364, 3364, 3444, 1796, 2304, 2564, 3108, 2852,
+        2884, 3684, 1408, 2308, 3108, 4068, 932, 1860, 2048, 2308, 3060, 1572,
+        1268, 612, 1408, 2740, 2884, 1796, 612, 676, 1536, 1268, 3364, 1796,
+        2516, 3597, 2516, 2516, 3597, 2616, 1055, 3597, 2516, 2516, 3597, 2616,
+        2516, 629, 1055, 2516, 3597, 2616, 2516, 3597, 2516, 2516, 3067, 2616,
+        1055, 629, 1055, 1932, 3067, 1155, 2516, 629, 2516, 1055, 3597, 1155,
+        1508, 1444, 768, 3812, 996, 3684, 1444, 3556, 512, 996, 740, 3428,
+        3556, 1124, 1280, 740, 740, 2148, 1124, 2212, 256, 740, 292, 3172,
+        2212, 100, 1280, 292, 2212, 2276, 100, 2404, 0, 2212, 996, 2276,
+    };
+    const auto actual = run_sampling_cases();
+    if (std::getenv("FISH_PRINT_GOLDEN")) {
+        for (size_t i = 0; i < actual.size(); ++i)
+            printf("%d,%s", actual[i], (i % 12 == 11) ? "\n" : " ");
+        printf("\n");
+    }
+    EXPECT_EQ(actual, expected);
+}
+
+// Average GPU time of one launch, in microseconds.
+template <typename Launch>
+static float average_gpu_us(cudaStream_t stream, int iterations, Launch launch) {
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    for (int i = 0; i < 5; ++i) launch(i);  // warm-up
+    CUDA_CHECK(cudaEventRecord(start, stream));
+    for (int i = 0; i < iterations; ++i) launch(i);
+    CUDA_CHECK(cudaEventRecord(stop, stream));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+    return ms * 1000.0f / iterations;
+}
+
+TEST_F(KernelTest, TopKSamplingCodebookIsFast) {
+    constexpr int kVocab = 4096;
+    std::vector<__half> h(kVocab);
+    for (int i = 0; i < kVocab; ++i) h[i] = to_half(std::sin(i * 0.37f) * 8.0f);
+    __half* d_logits;
+    int32_t* d_tok;
+    CUDA_CHECK(cudaMalloc(&d_logits, kVocab * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_tok, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_logits, h.data(), kVocab * sizeof(__half), cudaMemcpyHostToDevice));
+    const float us = average_gpu_us(stream_, 200, [&](int i) {
+        sample_top_k_top_p_range(d_logits, d_tok, 1, kVocab, 0, kVocab,
+                                 0.8f, 0.9f, 50, 42 + i, stream_);
+    });
+    printf("  top-50 of 4096: %.1f us\n", us);
+    EXPECT_LT(us, 120.0f);
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_tok));
+}
+
+// ── Paged attention (decode) ────────────────────────────────────────────────
+struct PagedCase {
+    int B, n_q, n_kv, D, layers, layer, max_blocks;
+    std::vector<int> seq_lens;
+    std::vector<__half> q, k, v;
+    std::vector<int32_t> block_table;
+
+    PagedCase(int batch, int q_heads, int kv_heads, int dim, std::vector<int> lens)
+        : B(batch), n_q(q_heads), n_kv(kv_heads), D(dim), layers(3), layer(1),
+          max_blocks(0), seq_lens(std::move(lens)) {
+        for (int len : seq_lens) max_blocks = std::max(max_blocks, (len + 15) / 16);
+        max_blocks = std::max(max_blocks, 1);
+        const int n_blocks = B * max_blocks;
+        std::mt19937 gen(7);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        q.resize(static_cast<size_t>(B) * n_q * D);
+        k.resize(static_cast<size_t>(n_blocks) * layers * n_kv * 16 * D);
+        v.resize(k.size());
+        for (auto& x : q) x = to_half(dist(gen) * 1.5f);
+        for (auto& x : k) x = to_half(dist(gen) * 1.5f);
+        for (auto& x : v) x = to_half(dist(gen));
+        block_table.resize(n_blocks);
+        std::iota(block_table.begin(), block_table.end(), 0);
+        std::shuffle(block_table.begin(), block_table.end(), gen);  // paged, not contiguous
+    }
+
+    std::vector<float> reference() const {
+        std::vector<float> out(q.size(), 0.0f);
+        for (int b = 0; b < B; ++b) {
+            for (int h = 0; h < n_q; ++h) {
+                const int len = seq_lens[b];
+                if (len <= 0) continue;
+                const int kv = h * n_kv / n_q;
+                std::vector<double> score(len);
+                std::vector<size_t> base(len);
+                double mx = -1e30;
+                for (int t = 0; t < len; ++t) {
+                    const int phys = block_table[b * max_blocks + t / 16];
+                    base[t] = (((static_cast<size_t>(phys) * layers + layer) * n_kv + kv) * 16 + t % 16) * D;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        dot += static_cast<double>(to_float(q[(b * n_q + h) * D + d])) * to_float(k[base[t] + d]);
+                    score[t] = dot / std::sqrt(static_cast<double>(D));
+                    mx = std::max(mx, score[t]);
+                }
+                double sum = 0.0;
+                for (auto& x : score) { x = std::exp(x - mx); sum += x; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int t = 0; t < len; ++t) acc += score[t] * to_float(v[base[t] + d]);
+                    out[(b * n_q + h) * D + d] = static_cast<float>(acc / sum);
+                }
+            }
+        }
+        return out;
+    }
+};
+
+struct PagedDevice {
+    __half *q, *k, *v, *out;
+    int32_t *table, *lens;
+    explicit PagedDevice(const PagedCase& c) {
+        auto upload = [](auto*& d, const auto& h) {
+            CUDA_CHECK(cudaMalloc(&d, h.size() * sizeof(h[0])));
+            CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(h[0]), cudaMemcpyHostToDevice));
+        };
+        upload(q, c.q); upload(k, c.k); upload(v, c.v);
+        upload(table, c.block_table); upload(lens, c.seq_lens);
+        CUDA_CHECK(cudaMalloc(&out, c.q.size() * sizeof(__half)));
+        CUDA_CHECK(cudaMemset(out, 0xff, c.q.size() * sizeof(__half)));
+    }
+    ~PagedDevice() {
+        cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(out); cudaFree(table); cudaFree(lens);
+    }
+    void run(const PagedCase& c, cudaStream_t stream) const {
+        paged_attention_decode(q, k, v, table, lens, out, c.B, c.n_q, c.D, c.max_blocks,
+                               1.0f / std::sqrt(static_cast<float>(c.D)), c.layer, c.layers,
+                               c.n_kv, stream);
+    }
+};
+
+TEST_F(KernelTest, PagedAttentionMatchesReference) {
+    const std::vector<PagedCase> cases = {
+        {1, 8, 2, 128, {1}},      {1, 8, 2, 128, {5}},    {1, 8, 2, 128, {16}},
+        {1, 8, 2, 128, {17}},     {1, 32, 8, 128, {100}}, {1, 32, 8, 128, {513}},
+        {2, 4, 4, 64, {300, 37}}, {2, 4, 1, 32, {0, 45}},
+    };
+    for (const auto& c : cases) {
+        PagedDevice d(c);
+        d.run(c, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        std::vector<__half> out(c.q.size());
+        CUDA_CHECK(cudaMemcpy(out.data(), d.out, out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        const auto ref = c.reference();
+        float worst = 0.0f;
+        for (size_t i = 0; i < out.size(); ++i) {
+            const float err = std::abs(to_float(out[i]) - ref[i]);
+            worst = std::isnan(err) ? INFINITY : std::max(worst, err);
+        }
+        EXPECT_LT(worst, 2e-3f) << "B=" << c.B << " heads=" << c.n_q << " len=" << c.seq_lens[0];
+    }
+}
+
+TEST_F(KernelTest, PagedAttentionLongSequenceIsFast) {
+    const PagedCase c(1, 32, 8, 128, {512});
+    PagedDevice d(c);
+    const float us = average_gpu_us(stream_, 100, [&](int) { d.run(c, stream_); });
+    printf("  paged attention, 32 heads x 512 tokens: %.1f us\n", us);
+    EXPECT_LT(us, 80.0f);
+}
+
+// ── Paged KV cache write ────────────────────────────────────────────────────
+TEST_F(KernelTest, PagedKvWritePlacesTokensInTheirBlocks) {
+    constexpr int KV = 3, D = 8, LAYERS = 2, LAYER = 1, MAX_BLOCKS = 4, BS = 16;
+    constexpr int PHYS = 6;
+    // Logical block 2 is unmapped (-1): its tokens must not be written.
+    const std::vector<int32_t> table = {4, 1, -1, 5};
+    const size_t cache_n = static_cast<size_t>(PHYS) * LAYERS * KV * BS * D;
+
+    struct Range { int start, T; };
+    for (const Range r : {Range{0, 1}, Range{17, 1}, Range{0, 40}, Range{10, 45}, Range{60, 8}}) {
+        const size_t n = static_cast<size_t>(KV) * r.T * D;
+        std::vector<__half> k(n), v(n), cache(cache_n, to_half(-7.0f));
+        for (size_t i = 0; i < n; ++i) {
+            k[i] = to_half(static_cast<float>(i % 1000));
+            v[i] = to_half(static_cast<float>(i % 1000) + 1000.0f);
+        }
+        __half *dk, *dv, *dkc, *dvc;
+        int32_t* dt;
+        CUDA_CHECK(cudaMalloc(&dk, n * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&dv, n * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&dkc, cache_n * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&dvc, cache_n * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&dt, table.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(dk, k.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv, v.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dkc, cache.data(), cache_n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dvc, cache.data(), cache_n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dt, table.data(), table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        paged_kv_write(dk, dv, dkc, dvc, dt, MAX_BLOCKS, r.start, r.T, KV, D, LAYER, LAYERS, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        std::vector<__half> expect_k = cache, expect_v = cache;
+        for (int h = 0; h < KV; ++h) {
+            for (int t = 0; t < r.T; ++t) {
+                const int pos = r.start + t;
+                if (pos / BS >= MAX_BLOCKS || table[pos / BS] < 0) continue;
+                const size_t dst = (((static_cast<size_t>(table[pos / BS]) * LAYERS + LAYER) * KV + h) * BS
+                                    + pos % BS) * D;
+                const size_t src = (static_cast<size_t>(h) * r.T + t) * D;
+                for (int d = 0; d < D; ++d) {
+                    expect_k[dst + d] = k[src + d];
+                    expect_v[dst + d] = v[src + d];
+                }
+            }
+        }
+        std::vector<__half> got_k(cache_n), got_v(cache_n);
+        CUDA_CHECK(cudaMemcpy(got_k.data(), dkc, cache_n * sizeof(__half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_v.data(), dvc, cache_n * sizeof(__half), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(std::memcmp(got_k.data(), expect_k.data(), cache_n * sizeof(__half)), 0)
+            << "K start=" << r.start << " T=" << r.T;
+        EXPECT_EQ(std::memcmp(got_v.data(), expect_v.data(), cache_n * sizeof(__half)), 0)
+            << "V start=" << r.start << " T=" << r.T;
+        cudaFree(dk); cudaFree(dv); cudaFree(dkc); cudaFree(dvc); cudaFree(dt);
+    }
+}
+
+// ── Penalized semantic sampling ─────────────────────────────────────────────
+// Host reference: repetition penalty, softmax over all candidates, top-k/top-p
+// filter, temperature, then inverse-CDF sampling in candidate order.
+static int reference_penalized_pick(std::vector<float> logits, const std::vector<uint8_t>& seen,
+                                    float penalty, float temperature, float top_p, int top_k,
+                                    float r) {
+    const int sz = static_cast<int>(logits.size());
+    for (int i = 0; i < sz; ++i) {
+        if (!seen[i]) continue;
+        if (logits[i] < 0.0f) logits[i] *= penalty;
+        else logits[i] /= penalty;
+    }
+    std::vector<int> order(sz);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    const float mx = logits[order[0]];
+    float sum = 0.0f;
+    for (int i = 0; i < sz; ++i) sum += std::exp(logits[order[i]] - mx);
+    std::vector<char> removed(sz, 1);
+    float cumsum = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        cumsum += std::exp(logits[order[i]] - mx) / sum;
+        if (i >= std::max(top_k, 1) || (i > 0 && cumsum > top_p)) break;
+        removed[order[i]] = 0;
+    }
+    const float inv_temp = 1.0f / std::max(temperature, 1e-5f);
+    float kept_max = -1e30f;
+    for (int i = 0; i < sz; ++i) {
+        logits[i] = removed[i] ? -1e30f : logits[i] * inv_temp;
+        kept_max = std::max(kept_max, logits[i]);
+    }
+    float kept_sum = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        logits[i] = std::exp(logits[i] - kept_max);
+        kept_sum += logits[i];
+    }
+    float acc = 0.0f;
+    for (int i = 0; i < sz; ++i) {
+        acc += logits[i] / kept_sum;
+        if (r < acc) return i;
+    }
+    return 0;
+}
+
+// Distinct FP16 values, so that sort order among ties never matters.
+static std::vector<__half> distinct_logits(int count, std::mt19937& gen) {
+    std::vector<uint16_t> bits;
+    for (uint16_t b = 0x3800; b < 0x4880; ++b) bits.push_back(b);  // 0.5 .. 9
+    for (uint16_t b = 0xb800; b < 0xc880; ++b) bits.push_back(b);  // -0.5 .. -9
+    std::shuffle(bits.begin(), bits.end(), gen);
+    std::vector<__half> out(count);
+    for (int i = 0; i < count; ++i) out[i] = __ushort_as_half(bits[i]);
+    return out;
+}
+
+TEST_F(KernelTest, PenalizedSemanticSamplingMatchesReference) {
+    constexpr int kSize = 4096, kStart = 100, kEos = 5, kVocab = 4300;
+    __half* d_logits;
+    int32_t* d_token;
+    uint8_t* d_seen;
+    CUDA_CHECK(cudaMalloc(&d_logits, kVocab * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_token, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_seen, kSize + 1));
+
+    std::mt19937 gen(99);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    int mismatches = 0, resampled = 0, trials = 0;
+    for (int trial = 0; trial < 300; ++trial) {
+        const bool compact = trial % 2 == 0;
+        const std::vector<__half> candidates = distinct_logits(kSize + 1, gen);
+        std::vector<__half> upload(compact ? kSize + 1 : kVocab, to_half(30.0f));
+        std::vector<float> ref_logits(kSize + 1);
+        for (int i = 0; i <= kSize; ++i) {
+            upload[compact ? i : (i == kSize ? kEos : kStart + i)] = candidates[i];
+            ref_logits[i] = to_float(candidates[i]);
+        }
+        // Penalize many of the strongest candidates so the penalty changes picks.
+        std::vector<uint8_t> seen(kSize + 1, 0);
+        for (int i = 0; i <= kSize; ++i)
+            seen[i] = (ref_logits[i] > 8.0f) ? (gen() % 2) : (gen() % 16 == 0);
+
+        PenalizedSampling params{};
+        params.repetition_penalty = trial % 3 == 0 ? 1.5f : 1.1f;
+        params.temperature = 0.3f + unit(gen);
+        params.top_p = trial % 5 == 0 ? 1.0f : 0.6f + 0.4f * unit(gen);
+        params.top_k = trial % 7 == 0 ? 1 : 50;
+        params.uniform = unit(gen);
+        params.repeat_temperature = 1.0f;
+        params.repeat_top_p = 0.9f;
+        params.repeat_uniform = unit(gen);
+        for (int& w : params.window) w = -1;
+
+        auto ref_id = [&](int pos) { return pos == kSize ? kEos : kStart + pos; };
+        const int normal = reference_penalized_pick(
+            ref_logits, seen, params.repetition_penalty, params.temperature, params.top_p,
+            params.top_k, params.uniform);
+        int expected = ref_id(normal);
+        // Every third trial puts the normal pick into the repetition window.
+        if (trial % 3 == 1) {
+            params.window[trial % kRasWindow] = expected;
+            if (normal < kSize) {  // EOS is never resampled
+                expected = ref_id(reference_penalized_pick(
+                    ref_logits, seen, params.repetition_penalty, params.repeat_temperature,
+                    params.repeat_top_p, params.top_k, params.repeat_uniform));
+                ++resampled;
+            }
+        }
+        const int mark = trial % 4 == 0 ? -1 : (trial % 4 == 1 ? kEos : kStart + trial);
+        params.mark_seen = mark;
+
+        CUDA_CHECK(cudaMemcpy(d_logits, upload.data(), upload.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_seen, seen.data(), seen.size(), cudaMemcpyHostToDevice));
+        sample_semantic_penalized(d_logits, d_token, d_seen, compact, kStart, kSize, kEos,
+                                  params, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        int32_t token = -1;
+        std::vector<uint8_t> seen_after(kSize + 1);
+        CUDA_CHECK(cudaMemcpy(&token, d_token, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(seen_after.data(), d_seen, seen_after.size(), cudaMemcpyDeviceToHost));
+        if (mark == kEos) seen[kSize] = 1;
+        else if (mark >= 0) seen[mark - kStart] = 1;
+        EXPECT_EQ(seen_after, seen) << "trial " << trial;
+        mismatches += token != expected;
+        ++trials;
+    }
+    EXPECT_GT(resampled, 50);
+    EXPECT_EQ(mismatches, 0) << "out of " << trials;
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_token));
+    CUDA_CHECK(cudaFree(d_seen));
+}
+
+TEST_F(KernelTest, PenalizedSemanticSamplingIsFast) {
+    constexpr int kSize = 4096;
+    std::mt19937 gen(3);
+    const auto h = distinct_logits(kSize + 1, gen);
+    __half* d_logits;
+    int32_t* d_token;
+    uint8_t* d_seen;
+    CUDA_CHECK(cudaMalloc(&d_logits, h.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_token, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_seen, kSize + 1));
+    CUDA_CHECK(cudaMemset(d_seen, 0, kSize + 1));
+    CUDA_CHECK(cudaMemcpy(d_logits, h.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    PenalizedSampling params{};
+    params.repetition_penalty = 1.1f;
+    params.temperature = 0.8f;
+    params.top_p = 0.9f;
+    params.top_k = 50;
+    params.uniform = 0.4f;
+    for (int& w : params.window) w = -1;
+    params.mark_seen = -1;
+    const float us = average_gpu_us(stream_, 200, [&](int) {
+        sample_semantic_penalized(d_logits, d_token, d_seen, true, 100, kSize, 5, params, stream_);
+    });
+    printf("  penalized semantic sample: %.1f us\n", us);
+    EXPECT_LT(us, 250.0f);
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_token));
+    CUDA_CHECK(cudaFree(d_seen));
+}
+
+// ── INT8 matrix-vector product ──────────────────────────────────────────────
+struct Int8MatVec {
+    int M, K, group_size, groups;
+    std::vector<int8_t> w;
+    std::vector<__half> w_scale, smooth, x;
+    int8_t* d_w;
+    __half *d_scale, *d_smooth, *d_x, *d_y;
+    cublasHandle_t cublas;
+
+    Int8MatVec(int m, int k, int group, bool use_smooth)
+        : M(m), K(k), group_size(group), groups((k + group - 1) / group) {
+        std::mt19937 gen(m + 31 * k + group);
+        std::uniform_int_distribution<int> weight(-127, 127);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+        w.resize(static_cast<size_t>(M) * K);
+        for (auto& v : w) v = static_cast<int8_t>(weight(gen));
+        w_scale.resize(static_cast<size_t>(M) * groups);
+        for (auto& v : w_scale) v = to_half((0.5f + unit(gen)) * 1e-3f);
+        x.resize(K);
+        // Different magnitude per group, so that mixing up group scales shows.
+        for (int i = 0; i < K; ++i)
+            x[i] = to_half((unit(gen) * 2.0f - 1.0f) * (1 + (i / group_size) % 5));
+        if (use_smooth) {
+            smooth.resize(K);
+            for (auto& v : smooth) v = to_half(0.5f + unit(gen));
+        }
+        auto upload = [](auto*& d, const auto& h) {
+            CUDA_CHECK(cudaMalloc(&d, h.size() * sizeof(h[0])));
+            CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(h[0]), cudaMemcpyHostToDevice));
+        };
+        upload(d_w, w);
+        upload(d_scale, w_scale);
+        upload(d_x, x);
+        d_smooth = nullptr;
+        if (use_smooth) upload(d_smooth, smooth);
+        CUDA_CHECK(cudaMalloc(&d_y, M * sizeof(__half)));
+        CUBLAS_CHECK(cublasCreate(&cublas));
+    }
+    ~Int8MatVec() {
+        cudaFree(d_w); cudaFree(d_scale); cudaFree(d_x); cudaFree(d_y);
+        if (d_smooth) cudaFree(d_smooth);
+        cublasDestroy(cublas);
+    }
+    void run(cudaStream_t stream) {
+        int8_dequant_gemm_fp16(d_w, d_scale, group_size, nullptr, d_smooth, d_x, d_y,
+                               M, 1, K, cublas, stream);
+    }
+    // Activations are quantized per group (max |x| -> 127), integer dot products
+    // are exact, and each group result is rescaled by both scales.
+    std::vector<float> reference() const {
+        std::vector<int> xq(K);
+        std::vector<float> xs(groups);
+        for (int g = 0; g < groups; ++g) {
+            const int start = g * group_size, end = std::min(start + group_size, K);
+            auto value = [&](int i) {
+                return to_float(x[i]) * (smooth.empty() ? 1.0f : to_float(smooth[i]));
+            };
+            float mx = 0.0f;
+            for (int i = start; i < end; ++i) mx = std::max(mx, std::fabs(value(i)));
+            xs[g] = std::max(mx / 127.0f, 1e-8f);
+            for (int i = start; i < end; ++i) {
+                const int q = static_cast<int>(std::nearbyint(value(i) * (1.0f / xs[g])));
+                xq[i] = std::max(-127, std::min(127, q));
+            }
+        }
+        std::vector<float> y(M);
+        for (int m = 0; m < M; ++m) {
+            double acc = 0.0;
+            for (int g = 0; g < groups; ++g) {
+                const int start = g * group_size, end = std::min(start + group_size, K);
+                long long dot = 0;
+                for (int i = start; i < end; ++i)
+                    dot += static_cast<int>(w[static_cast<size_t>(m) * K + i]) * xq[i];
+                acc += static_cast<double>(dot) * to_float(w_scale[static_cast<size_t>(m) * groups + g]) * xs[g];
+            }
+            y[m] = static_cast<float>(acc);
+        }
+        return y;
+    }
+};
+
+struct Int8Shape { int M, K, group; bool smooth; };
+
+static void expect_int8_matches_reference(const std::vector<Int8Shape>& shapes, cudaStream_t stream) {
+    for (const Int8Shape& sh : shapes) {
+        Int8MatVec t(sh.M, sh.K, sh.group, sh.smooth);
+        t.run(stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<__half> out(sh.M);
+        CUDA_CHECK(cudaMemcpy(out.data(), t.d_y, sh.M * sizeof(__half), cudaMemcpyDeviceToHost));
+        const auto ref = t.reference();
+        float worst = 0.0f;
+        for (int m = 0; m < sh.M; ++m) {
+            const float err = std::fabs(to_float(out[m]) - ref[m]) / (std::fabs(ref[m]) + 1.0f);
+            worst = std::isnan(err) ? INFINITY : std::max(worst, err);
+        }
+        EXPECT_LT(worst, 1.5e-3f) << "M=" << sh.M << " K=" << sh.K << " group=" << sh.group;
+    }
+}
+
+TEST_F(KernelTest, Int8MatVecMatchesReference) {
+    expect_int8_matches_reference({
+        {37, 2560, 256, false}, {300, 2560, 64, true},   {9, 9728, 256, false},
+        {64, 9728, 9728, false}, {5, 80, 16, true},      {13, 592, 256, false},
+        {1, 4096, 64, false},
+    }, stream_);
+}
+
+// Rows or groups that do not start on a 4-byte boundary.
+TEST_F(KernelTest, Int8MatVecHandlesUnalignedShapes) {
+    expect_int8_matches_reference({{7, 100, 10, false}, {11, 2570, 256, true}, {3, 37, 37, false}},
+                                  stream_);
+}
+
+// The largest matrix of the model (9728 x 2560, ~25 MB of INT8 weights).
+TEST_F(KernelTest, Int8MatVecIsFast) {
+    for (int group : {256, 64}) {
+        Int8MatVec t(9728, 2560, group, true);
+        const float us = average_gpu_us(stream_, 200, [&](int) { t.run(stream_); });
+        printf("  int8 matvec 9728x2560 group %d (incl. activation quantization): %.1f us\n",
+               group, us);
+        EXPECT_LT(us, 45.0f);
+    }
 }
 
 // ── Thread count stress test ────────────────────────────────────────────────
