@@ -64,10 +64,17 @@ bool BlockManager::ensure_capacity(size_t required_blocks) {
         * cfg_.block_size * cfg_.head_dim * sizeof(__half);
     __half* new_k_cache = nullptr;
     __half* new_v_cache = nullptr;
-    CUDA_CHECK(cudaMallocAsync(&new_k_cache, per_cache, stream_));
-    CUDA_CHECK(cudaMallocAsync(&new_v_cache, per_cache, stream_));
-    CUDA_CHECK(cudaMemsetAsync(new_k_cache, 0, per_cache, stream_));
-    CUDA_CHECK(cudaMemsetAsync(new_v_cache, 0, per_cache, stream_));
+    try {
+        CUDA_CHECK(cudaMallocAsync(&new_k_cache, per_cache, stream_));
+        CUDA_CHECK(cudaMallocAsync(&new_v_cache, per_cache, stream_));
+        CUDA_CHECK(cudaMemsetAsync(new_k_cache, 0, per_cache, stream_));
+        CUDA_CHECK(cudaMemsetAsync(new_v_cache, 0, per_cache, stream_));
+    } catch (...) {
+        // Keep the old cache and do not leak half of the new one.
+        if (new_k_cache) cudaFreeAsync(new_k_cache, stream_);
+        if (new_v_cache) cudaFreeAsync(new_v_cache, stream_);
+        throw;
+    }
     if (k_cache_) CUDA_CHECK(cudaFreeAsync(k_cache_, stream_));
     if (v_cache_) CUDA_CHECK(cudaFreeAsync(v_cache_, stream_));
     k_cache_ = new_k_cache;

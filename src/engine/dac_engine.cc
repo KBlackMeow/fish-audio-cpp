@@ -53,11 +53,12 @@ static void quantized_gemm_fp16(int M_out, int N_out, int K,
                                  const __half* act_scale,
                                  const __half* smooth_inv,
                                  const __half* X, __half* Y,
+                                 kernels::Int8Workspace& int8_ws,
                                  cublasHandle_t cublas, cudaStream_t stream) {
     if (scale != nullptr) {
         kernels::int8_dequant_gemm_fp16(
             reinterpret_cast<const int8_t*>(W), scale, group_size, act_scale, smooth_inv,
-            X, Y, M_out, N_out, K, cublas, stream);
+            X, Y, M_out, N_out, K, int8_ws, cublas, stream);
     } else {
         gemm_fp16(M_out, N_out, K, W, X, Y, cublas);
     }
@@ -136,6 +137,30 @@ void dump_device_f16(const std::string& name, const __half* d, const std::vector
     write_f32_tensor(prefix + "_" + name + ".bin", shape, hf.data(), n);
 }
 
+// cuDNN descriptors for one 2-D convolution, destroyed on every exit path.
+struct ConvDescriptors {
+    cudnnTensorDescriptor_t x = nullptr;
+    cudnnTensorDescriptor_t y = nullptr;
+    cudnnFilterDescriptor_t w = nullptr;
+    cudnnConvolutionDescriptor_t conv = nullptr;
+
+    ConvDescriptors() = default;
+    ConvDescriptors(const ConvDescriptors&) = delete;
+    ConvDescriptors& operator=(const ConvDescriptors&) = delete;
+    void create() {
+        CUDNN_CHECK(cudnnCreateTensorDescriptor(&x));
+        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y));
+        CUDNN_CHECK(cudnnCreateFilterDescriptor(&w));
+        CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv));
+    }
+    ~ConvDescriptors() {
+        if (x) cudnnDestroyTensorDescriptor(x);
+        if (y) cudnnDestroyTensorDescriptor(y);
+        if (w) cudnnDestroyFilterDescriptor(w);
+        if (conv) cudnnDestroyConvolutionDescriptor(conv);
+    }
+};
+
 std::vector<__half> fuse_weight_norm(const TensorView& g_tv, const TensorView& v_tv) {
     int c0 = static_cast<int>(v_tv.shape[0]);
     int c1 = static_cast<int>(v_tv.shape[1]);
@@ -198,13 +223,19 @@ DACEngine::~DACEngine() {
     }
     for (__half* p : gpu_in_proj_w_) if (p) cudaFree(p);
     for (__half* p : gpu_in_proj_b_) if (p) cudaFree(p);
-    if (latent_buf_) { cudaFree(latent_buf_); latent_buf_ = nullptr; }
-    if (decoder_buf_a_) { cudaFree(decoder_buf_a_); decoder_buf_a_ = nullptr; }
-    if (decoder_buf_b_) { cudaFree(decoder_buf_b_); decoder_buf_b_ = nullptr; }
-    if (decoder_buf_c_) { cudaFree(decoder_buf_c_); decoder_buf_c_ = nullptr; }
-    if (decoder_buf_d_) { cudaFree(decoder_buf_d_); decoder_buf_d_ = nullptr; }
-    if (encoder_buf_h_) { cudaFree(encoder_buf_h_); encoder_buf_h_ = nullptr; }
-    if (encoder_buf_)  { cudaFree(encoder_buf_);  encoder_buf_  = nullptr; }
+}
+
+void DACEngine::release_activation_buffers() {
+    decoder_buf_a_.reset();
+    decoder_buf_b_.reset();
+    decoder_buf_c_.reset();
+    decoder_buf_d_.reset();
+    conv_pad_buf_.reset();
+    conv_full_buf_.reset();
+    conv_ws_buf_.reset();
+    attn_ws_buf_.reset();
+    ffn_f32_buf_.reset();
+    input_audio_buf_.reset();
 }
 
 void DACEngine::load_decoder_weights() {
@@ -585,12 +616,6 @@ void DACEngine::init() {
         gpu_out_proj_b_[i] = bias_gp;
     }
 
-    // Allocate latent workspace: [B, DAC_LATENT_DIM, T] float32 accumulator
-    // Size for a reasonable max T
-    size_t latent_bytes = (size_t)1 * DAC_LATENT_DIM * 1024 * sizeof(float);
-    CUDA_CHECK(cudaMalloc(&latent_buf_, latent_bytes));
-    CUDA_CHECK(cudaMemset(latent_buf_, 0, latent_bytes));
-
     load_decoder_weights();
 
     spdlog::info("DACEngine::init: GPU RVQ ready, {} codebooks uploaded", DAC_TOTAL_CODEBOOKS);
@@ -610,23 +635,15 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
     //   decoder block 3 output:     192 * (1024T)
     //   decoder block 4 output:      96 * (2048T)
     // = 196608*T half values. Keep headroom for temporary/residual buffers.
-    size_t need = static_cast<size_t>(batch_size) * code_len * 260000;
-    if (need > decoder_buf_elems_) {
-        if (decoder_buf_a_) cudaFree(decoder_buf_a_);
-        if (decoder_buf_b_) cudaFree(decoder_buf_b_);
-        if (decoder_buf_c_) cudaFree(decoder_buf_c_);
-        if (decoder_buf_d_) cudaFree(decoder_buf_d_);
-        CUDA_CHECK(cudaMalloc(&decoder_buf_a_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_b_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_c_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_d_, need * sizeof(__half)));
-        decoder_buf_elems_ = need;
-    }
+    const size_t need = static_cast<size_t>(batch_size) * code_len * 260000;
+    __half* const buf_a = decoder_buf_a_.reserve(need);
+    __half* const buf_b = decoder_buf_b_.reserve(need);
+    __half* const buf_c = decoder_buf_c_.reserve(need);
+    __half* const buf_d = decoder_buf_d_.reserve(need);
 
-    kernels::f32_to_f16_cast(latent_buf_, decoder_buf_a_,
+    kernels::f32_to_f16_cast(latent_buf_.get(), buf_a,
                              batch_size * DAC_LATENT_DIM * code_len, stream_);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    dump_device_f32("rvq", latent_buf_, {batch_size, DAC_LATENT_DIM, code_len});
+    dump_device_f32("rvq", latent_buf_.get(), {batch_size, DAC_LATENT_DIM, code_len});
 
     auto add_bias = [&](const ConvWeight& cw, __half* dst, int B, int C, int L) {
         cudnnTensorDescriptor_t y_desc, b_desc;
@@ -655,55 +672,39 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
 
         // Depthwise conv: use custom kernel
         if (groups > 1 && groups == Cin && groups == Cout && dilation == 1 && stride == 1) {
-            __half* padded = nullptr;
-            CUDA_CHECK(cudaMalloc(&padded, static_cast<size_t>(B) * Cin * paddedL * sizeof(__half)));
+            __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(B) * Cin * paddedL);
             kernels::left_pad_time_fp16(src, padded, B, Cin, L, pad_left, pad_right, stream_);
             kernels::depthwise_conv1d_fp16(padded, cw.weight, cw.bias, dst,
                                            B, Cin, L, cw.k, paddedL, stream_);
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-            cudaFree(padded);
             return L;
         }
 
-        __half* padded = nullptr;
-        CUDA_CHECK(cudaMalloc(&padded, static_cast<size_t>(B) * Cin * paddedL * sizeof(__half)));
+        __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(B) * Cin * paddedL);
         kernels::left_pad_time_fp16(src, padded, B, Cin, L, pad_left, pad_right, stream_);
 
-        cudnnTensorDescriptor_t x_desc, y_desc;
-        cudnnFilterDescriptor_t w_desc;
-        cudnnConvolutionDescriptor_t conv_desc;
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y_desc));
-        CUDNN_CHECK(cudnnCreateFilterDescriptor(&w_desc));
-        CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv_desc));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(x_desc, CUDNN_TENSOR_NCHW,
+        ConvDescriptors d;
+        d.create();
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.x, CUDNN_TENSOR_NCHW,
                                                CUDNN_DATA_HALF, B, Cin, 1, paddedL));
-        CUDNN_CHECK(cudnnSetFilter4dDescriptor(w_desc, CUDNN_DATA_HALF,
+        CUDNN_CHECK(cudnnSetFilter4dDescriptor(d.w, CUDNN_DATA_HALF,
                                                CUDNN_TENSOR_NCHW, Cout, Cin, 1, cw.k));
-        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(conv_desc, 0, 0, stride, 1, 1, dilation,
+        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(d.conv, 0, 0, stride, 1, 1, dilation,
                                                     CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
-        CUDNN_CHECK(cudnnSetConvolutionGroupCount(conv_desc, groups));
-        CUDNN_CHECK(cudnnSetConvolutionMathType(conv_desc, CUDNN_TENSOR_OP_MATH));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(y_desc, CUDNN_TENSOR_NCHW,
+        CUDNN_CHECK(cudnnSetConvolutionGroupCount(d.conv, groups));
+        CUDNN_CHECK(cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH));
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.y, CUDNN_TENSOR_NCHW,
                                                CUDNN_DATA_HALF, B, Cout, 1, outL));
         size_t ws_size = 0;
         CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
-            cudnn_, x_desc, w_desc, conv_desc, y_desc,
+            cudnn_, d.x, d.w, d.conv, d.y,
             CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, &ws_size));
-        void* ws = nullptr;
-        if (ws_size) CUDA_CHECK(cudaMalloc(&ws, ws_size));
+        void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
         float alpha = 1.0f, beta = 0.0f;
         CUDNN_CHECK(cudnnConvolutionForward(
-            cudnn_, &alpha, x_desc, padded, w_desc, cw.weight, conv_desc,
+            cudnn_, &alpha, d.x, padded, d.w, cw.weight, d.conv,
             CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, ws, ws_size,
-            &beta, y_desc, dst));
-        if (ws) cudaFree(ws);
+            &beta, d.y, dst));
         add_bias(cw, dst, B, Cout, outL);
-        cudaFree(padded);
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
-        CUDNN_CHECK(cudnnDestroyFilterDescriptor(w_desc));
-        CUDNN_CHECK(cudnnDestroyConvolutionDescriptor(conv_desc));
         return outL;
     };
 
@@ -711,31 +712,31 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
                         int B, int Cin, int L) -> int {
         const auto& dw = dense_weights_.at(key);
         int N = B * L;
-        kernels::transpose_fp16(src, decoder_buf_d_, Cin, N, L, Cin, stream_);
+        kernels::transpose_fp16(src, buf_d, Cin, N, L, Cin, stream_);
         quantized_gemm_fp16(dw.out, N, dw.in, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv,
-                            decoder_buf_d_, decoder_buf_c_, cublas_, stream_);
-        kernels::transpose_fp16(decoder_buf_c_, dst, N, dw.out, dw.out, L, stream_);
+                            buf_d, buf_c, int8_ws_, cublas_, stream_);
+        kernels::transpose_fp16(buf_c, dst, N, dw.out, dw.out, L, stream_);
         kernels::add_channel_bias(dst, dw.bias, B, dw.out, L, stream_);
         return dw.out;
     };
 
     auto convnext = [&](const std::string& prefix, __half* x, int B, int C, int L) {
         // scratch ownership inside this block:
-        //   decoder_buf_b_: after dwconv / normalized / pwconv1 / gelu
-        //   decoder_buf_d_: pwconv2 result (separate buffer to avoid
+        //   buf_b: after dwconv / normalized / pwconv1 / gelu
+        //   buf_d: pwconv2 result (separate buffer to avoid
         //                    in-place transpose aliasing in dense_cf)
-        conv1d(prefix + ".dwconv", x, decoder_buf_b_, B, C, L, 1, C);
-        kernels::layer_norm_channels_fp16(decoder_buf_b_,
+        conv1d(prefix + ".dwconv", x, buf_b, B, C, L, 1, C);
+        kernels::layer_norm_channels_fp16(buf_b,
                                           vector_weights_.at(prefix + ".norm.weight"),
                                           vector_weights_.at(prefix + ".norm.bias"),
-                                          decoder_buf_c_, B, C, L, 1e-6f, stream_);
-        dense_cf(prefix + ".pwconv1", decoder_buf_c_, decoder_buf_b_, B, C, L);
-        kernels::gelu_forward(decoder_buf_b_, B * 4096 * L, stream_);
-        // NOTE: write pwconv2 result to decoder_buf_d_ (NOT decoder_buf_c_)
-        // because dense_cf internally writes GEMM output to decoder_buf_c_
-        // and then transpose reads it — aliasing if dst == decoder_buf_c_.
-        dense_cf(prefix + ".pwconv2", decoder_buf_b_, decoder_buf_d_, B, 4096, L);
-        kernels::channel_scale_residual(x, decoder_buf_d_,
+                                          buf_c, B, C, L, 1e-6f, stream_);
+        dense_cf(prefix + ".pwconv1", buf_c, buf_b, B, C, L);
+        kernels::gelu_forward(buf_b, B * 4096 * L, stream_);
+        // NOTE: write pwconv2 result to buf_d (NOT buf_c)
+        // because dense_cf internally writes GEMM output to buf_c
+        // and then transpose reads it — aliasing if dst == buf_c.
+        dense_cf(prefix + ".pwconv2", buf_b, buf_d, B, 4096, L);
+        kernels::channel_scale_residual(x, buf_d,
                                         vector_weights_.at(prefix + ".gamma"),
                                         B, C, L, stream_);
     };
@@ -743,7 +744,7 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
     auto dense_nobias = [&](const std::string& key, const __half* src, __half* dst,
                             int rows, int in_dim) {
         const auto& dw = dense_weights_.at(key);
-        quantized_gemm_fp16(dw.out, rows, in_dim, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv, src, dst, cublas_, stream_);
+        quantized_gemm_fp16(dw.out, rows, in_dim, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv, src, dst, int8_ws_, cublas_, stream_);
         return dw.out;
     };
 
@@ -755,20 +756,19 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         const int HD = 64;
         const int I = 3072;
         const int T = L;
-        kernels::transpose_fp16(cf, decoder_buf_b_, D, T, T, D, stream_); // [T,D]
-        __half* x = decoder_buf_b_;
-        __half* norm = decoder_buf_c_;
-        __half* qkv = decoder_buf_d_;
-        __half* q = decoder_buf_a_;
+        kernels::transpose_fp16(cf, buf_b, D, T, T, D, stream_); // [T,D]
+        __half* x = buf_b;
+        __half* norm = buf_c;
+        __half* qkv = buf_d;
+        __half* q = buf_a;
         __half* k = q + static_cast<size_t>(D) * T;
         __half* v = k + static_cast<size_t>(D) * T;
-        __half* attn_heads = decoder_buf_c_;
-        __half* merged = decoder_buf_d_;
-        __half* out = decoder_buf_a_;
+        __half* attn_heads = buf_c;
+        __half* merged = buf_d;
+        __half* out = buf_a;
 
-        size_t attn_ws_elems = static_cast<size_t>(H) * T * T + 2ULL * H * T * HD;
-        __half* attn_ws = nullptr;
-        CUDA_CHECK(cudaMalloc(&attn_ws, attn_ws_elems * sizeof(__half)));
+        __half* attn_ws = attn_ws_buf_.reserve(
+            kernels::prefill_attention_workspace_elems(H, T, HD));
 
         for (int l = 0; l < 8; ++l) {
             std::string p = "quantizer.post_module.layers." + std::to_string(l);
@@ -802,7 +802,6 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         kernels::rms_norm(x, vector_weights_.at("quantizer.post_module.norm.weight"),
                           norm, T, D, 1e-5f, stream_);
         kernels::transpose_fp16(norm, cf, T, D, D, T, stream_);
-        cudaFree(attn_ws);
     };
 
     auto transconv1d = [&](const std::string& key, const __half* src, __half* dst,
@@ -811,44 +810,31 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         int Cout = cw.c1;
         int fullL = (L - 1) * stride + cw.k;
         int outL = L * stride;
-        __half* out_full = nullptr;
-        CUDA_CHECK(cudaMalloc(&out_full, static_cast<size_t>(B) * Cout * fullL * sizeof(__half)));
+        __half* out_full = conv_full_buf_.reserve(static_cast<size_t>(B) * Cout * fullL);
 
-        cudnnTensorDescriptor_t x_desc, y_desc;
-        cudnnFilterDescriptor_t w_desc;
-        cudnnConvolutionDescriptor_t conv_desc;
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y_desc));
-        CUDNN_CHECK(cudnnCreateFilterDescriptor(&w_desc));
-        CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv_desc));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(x_desc, CUDNN_TENSOR_NCHW,
+        ConvDescriptors d;
+        d.create();
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.x, CUDNN_TENSOR_NCHW,
                                                CUDNN_DATA_HALF, B, Cin, 1, L));
-        CUDNN_CHECK(cudnnSetFilter4dDescriptor(w_desc, CUDNN_DATA_HALF,
+        CUDNN_CHECK(cudnnSetFilter4dDescriptor(d.w, CUDNN_DATA_HALF,
                                                CUDNN_TENSOR_NCHW, Cin, Cout, 1, cw.k));
-        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(conv_desc, 0, 0, 1, stride, 1, 1,
+        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(d.conv, 0, 0, 1, stride, 1, 1,
                                                     CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
-        CUDNN_CHECK(cudnnSetConvolutionMathType(conv_desc, CUDNN_TENSOR_OP_MATH));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(y_desc, CUDNN_TENSOR_NCHW,
+        CUDNN_CHECK(cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH));
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.y, CUDNN_TENSOR_NCHW,
                                                CUDNN_DATA_HALF, B, Cout, 1, fullL));
         size_t ws_size = 0;
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
-            cudnn_, w_desc, x_desc, conv_desc, y_desc,
+            cudnn_, d.w, d.x, d.conv, d.y,
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, &ws_size));
-        void* ws = nullptr;
-        if (ws_size) CUDA_CHECK(cudaMalloc(&ws, ws_size));
+        void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
         float alpha = 1.0f, beta = 0.0f;
         CUDNN_CHECK(cudnnConvolutionBackwardData(
-            cudnn_, &alpha, w_desc, cw.weight, x_desc, src, conv_desc,
+            cudnn_, &alpha, d.w, cw.weight, d.x, src, d.conv,
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, ws, ws_size,
-            &beta, y_desc, out_full));
-        if (ws) cudaFree(ws);
+            &beta, d.y, out_full));
         add_bias(cw, out_full, B, Cout, fullL);
         kernels::crop_time_fp16(out_full, dst, B, Cout, fullL, outL, 0, stream_);
-        cudaFree(out_full);
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
-        CUDNN_CHECK(cudnnDestroyFilterDescriptor(w_desc));
-        CUDNN_CHECK(cudnnDestroyConvolutionDescriptor(conv_desc));
         return outL;
     };
 
@@ -870,31 +856,30 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
     int B = batch_size;
     int C = DAC_LATENT_DIM;
     int L = code_len;
-    __half* x = decoder_buf_a_;
-    __half* s1 = decoder_buf_b_;
-    __half* s2 = decoder_buf_c_;
+    __half* x = buf_a;
+    __half* s1 = buf_b;
+    __half* s2 = buf_c;
 
     post_module(x, B, C, L);
 
-    L = transconv1d("quantizer.upsample.0.0", x, decoder_buf_b_, B, C, L, 2);
-    CUDA_CHECK(cudaMemcpyAsync(decoder_buf_a_, decoder_buf_b_,
+    L = transconv1d("quantizer.upsample.0.0", x, buf_b, B, C, L, 2);
+    CUDA_CHECK(cudaMemcpyAsync(buf_a, buf_b,
                                static_cast<size_t>(B) * C * L * sizeof(__half),
                                cudaMemcpyDeviceToDevice, stream_));
-    x = decoder_buf_a_;
+    x = buf_a;
     convnext("quantizer.upsample.0.1", x, B, C, L);
 
-    L = transconv1d("quantizer.upsample.1.0", x, decoder_buf_b_, B, C, L, 2);
-    CUDA_CHECK(cudaMemcpyAsync(decoder_buf_a_, decoder_buf_b_,
+    L = transconv1d("quantizer.upsample.1.0", x, buf_b, B, C, L, 2);
+    CUDA_CHECK(cudaMemcpyAsync(buf_a, buf_b,
                                static_cast<size_t>(B) * C * L * sizeof(__half),
                                cudaMemcpyDeviceToDevice, stream_));
-    x = decoder_buf_a_;
+    x = buf_a;
     convnext("quantizer.upsample.1.1", x, B, C, L);
-    s1 = decoder_buf_b_; s2 = decoder_buf_c_;
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    s1 = buf_b; s2 = buf_c;
     dump_device_f16("upsample", x, {B, C, L});
 
     conv1d("decoder.model.0", x, s1, B, C, L, 1);
-    x = s1; s1 = decoder_buf_a_; s2 = decoder_buf_c_; C = 1536;
+    x = s1; s1 = buf_a; s2 = buf_c; C = 1536;
 
     struct BlockSpec { int idx; int in_c; int out_c; int stride; };
     const BlockSpec blocks[] = {
@@ -910,8 +895,8 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
                         s1, s2, B, b.in_c, L, b.stride);
         x = s2;
         C = b.out_c;
-        __half* r_s1 = (x == decoder_buf_a_) ? decoder_buf_b_ : decoder_buf_a_;
-        __half* r_s2 = (x == decoder_buf_c_) ? decoder_buf_b_ : decoder_buf_c_;
+        __half* r_s1 = (x == buf_a) ? buf_b : buf_a;
+        __half* r_s2 = (x == buf_c) ? buf_b : buf_c;
         residual_unit("decoder.model." + std::to_string(b.idx) + ".block.2",
                       x, r_s1, r_s2, B, C, L, 1);
         residual_unit("decoder.model." + std::to_string(b.idx) + ".block.3",
@@ -924,7 +909,6 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
 
     snake_cf("decoder.model.5", x, s1, B, C, L);
     conv1d("decoder.model.6", s1, s2, B, C, L, 1);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     dump_device_f16("pre_tanh", s2, {B, 1, L});
     kernels::tanh_half_to_float(s2, audio, B * L, stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -950,21 +934,16 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
     // The largest channels-first encoder activation is block.0:
     // 64 channels at the original padded audio length. Later stages increase
     // channels only after downsampling, so they are smaller than this bound.
-    size_t need = static_cast<size_t>(B) * padded_audio_len * 64;
-    if (!decoder_buf_a_ || need > decoder_buf_elems_) {
-        if (decoder_buf_a_) { cudaFree(decoder_buf_a_); cudaFree(decoder_buf_b_);
-                              cudaFree(decoder_buf_c_); cudaFree(decoder_buf_d_); }
-        CUDA_CHECK(cudaMalloc(&decoder_buf_a_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_b_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_c_, need * sizeof(__half)));
-        CUDA_CHECK(cudaMalloc(&decoder_buf_d_, need * sizeof(__half)));
-        decoder_buf_elems_ = need;
-    }
+    const size_t need = static_cast<size_t>(B) * padded_audio_len * 64;
+    __half* const buf_a = decoder_buf_a_.reserve(need);
+    __half* const buf_b = decoder_buf_b_.reserve(need);
+    __half* const buf_c = decoder_buf_c_.reserve(need);
+    __half* const buf_d = decoder_buf_d_.reserve(need);
+    __half* const buf_h = encoder_buf_h_.get();
 
     // Copy audio to GPU, right-pad to the same frame boundary as Python DAC.encode(),
     // then cast to FP16.
-    float* d_audio;
-    CUDA_CHECK(cudaMalloc(&d_audio, static_cast<size_t>(B) * padded_audio_len * sizeof(float)));
+    float* d_audio = input_audio_buf_.reserve(static_cast<size_t>(B) * padded_audio_len);
     CUDA_CHECK(cudaMemsetAsync(d_audio, 0,
                                static_cast<size_t>(B) * padded_audio_len * sizeof(float),
                                stream_));
@@ -974,9 +953,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
                                    static_cast<size_t>(audio_len) * sizeof(float),
                                    cudaMemcpyHostToDevice, stream_));
     }
-    kernels::f32_to_f16_cast(d_audio, encoder_buf_h_, B * padded_audio_len, stream_);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    cudaFree(d_audio);
+    kernels::f32_to_f16_cast(d_audio, buf_h, B * padded_audio_len, stream_);
 
     bool debug_encoder = std::getenv("FISH_DEBUG_DAC_ENCODER") != nullptr;
     auto log_half_stats = [&](const char* name, const __half* ptr, int Bc, int Cc, int Lc) {
@@ -995,7 +972,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         spdlog::info("DAC encoder {} stats: shape=[{},{},{}] min={:.6f} max={:.6f} nan={} inf={}",
                      name, Bc, Cc, Lc, mn, mx, n_nan, n_inf);
     };
-    log_half_stats("input", encoder_buf_h_, B, 1, L);
+    log_half_stats("input", buf_h, B, 1, L);
 
     // Shared helpers
     auto enc_snake_cf = [&](const std::string& key, const __half* src, __half* dst,
@@ -1007,7 +984,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
     auto dense_nobias = [&](const std::string& key, const __half* src, __half* dst,
                             int rows, int in_dim) {
         const auto& dw = dense_weights_.at(key);
-        quantized_gemm_fp16(dw.out, rows, in_dim, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv, src, dst, cublas_, stream_);
+        quantized_gemm_fp16(dw.out, rows, in_dim, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv, src, dst, int8_ws_, cublas_, stream_);
         return dw.out;
     };
 
@@ -1022,8 +999,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         int pad_right = std::max(0, (outL - 1) * stride + k_eff - pad_left - Lc);
         int paddedL = Lc + pad_left + pad_right;
 
-        __half* padded = nullptr;
-        CUDA_CHECK(cudaMalloc(&padded, static_cast<size_t>(Bc) * Cin * paddedL * sizeof(__half)));
+        __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(Bc) * Cin * paddedL);
         kernels::left_pad_time_fp16(src, padded, Bc, Cin, Lc, pad_left, pad_right, stream_);
 
         if (groups > 1 && groups == Cin && groups == Cout && dilation == 1 && stride == 1) {
@@ -1036,8 +1012,6 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
             kernels::strided_conv1d_fp16(padded, cw.weight, cw.bias, dst,
                                          Bc, Cin, Cout, Lc, outL, k, stride, dilation, paddedL, stream_);
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-        cudaFree(padded);
         return outL;
     };
 
@@ -1045,30 +1019,30 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
                             int Bc, int Cin, int Lc) -> int {
         const auto& dw = dense_weights_.at(key);
         int N = Bc * Lc;
-        kernels::transpose_fp16(src, decoder_buf_d_, Cin, N, Lc, Cin, stream_);
+        kernels::transpose_fp16(src, buf_d, Cin, N, Lc, Cin, stream_);
         quantized_gemm_fp16(dw.out, N, dw.in, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv,
-                            decoder_buf_d_, decoder_buf_c_, cublas_, stream_);
-        kernels::transpose_fp16(decoder_buf_c_, dst, N, dw.out, dw.out, Lc, stream_);
+                            buf_d, buf_c, int8_ws_, cublas_, stream_);
+        kernels::transpose_fp16(buf_c, dst, N, dw.out, dw.out, Lc, stream_);
         kernels::add_channel_bias(dst, dw.bias, Bc, dw.out, Lc, stream_);
         return dw.out;
     };
 
     auto enc_convnext = [&](const std::string& prefix, const std::string& dump_base,
                             __half* cx, int Bc, int Cc, int Lc) {
-        enc_conv1d(prefix + ".dwconv", cx, decoder_buf_b_, Bc, Cc, Lc, 1, Cc, 1);
-        dump_device_f16(dump_base + "_dwconv", decoder_buf_b_, {Bc, Cc, Lc});
-        kernels::layer_norm_channels_fp16(decoder_buf_b_,
+        enc_conv1d(prefix + ".dwconv", cx, buf_b, Bc, Cc, Lc, 1, Cc, 1);
+        dump_device_f16(dump_base + "_dwconv", buf_b, {Bc, Cc, Lc});
+        kernels::layer_norm_channels_fp16(buf_b,
             vector_weights_.at(prefix + ".norm.weight"),
             vector_weights_.at(prefix + ".norm.bias"),
-            decoder_buf_c_, Bc, Cc, Lc, 1e-6f, stream_);
-        dump_device_f16(dump_base + "_norm", decoder_buf_c_, {Bc, Cc, Lc});
-        enc_dense_cf(prefix + ".pwconv1", decoder_buf_c_, decoder_buf_b_, Bc, Cc, Lc);
-        dump_device_f16(dump_base + "_pwconv1", decoder_buf_b_, {Bc, 4 * Cc, Lc});
-        kernels::gelu_forward(decoder_buf_b_, Bc * 4 * Cc * Lc, stream_);
-        dump_device_f16(dump_base + "_gelu", decoder_buf_b_, {Bc, 4 * Cc, Lc});
-        enc_dense_cf(prefix + ".pwconv2", decoder_buf_b_, decoder_buf_d_, Bc, 4 * Cc, Lc);
-        dump_device_f16(dump_base + "_pwconv2", decoder_buf_d_, {Bc, Cc, Lc});
-        kernels::channel_scale_residual(cx, decoder_buf_d_,
+            buf_c, Bc, Cc, Lc, 1e-6f, stream_);
+        dump_device_f16(dump_base + "_norm", buf_c, {Bc, Cc, Lc});
+        enc_dense_cf(prefix + ".pwconv1", buf_c, buf_b, Bc, Cc, Lc);
+        dump_device_f16(dump_base + "_pwconv1", buf_b, {Bc, 4 * Cc, Lc});
+        kernels::gelu_forward(buf_b, Bc * 4 * Cc * Lc, stream_);
+        dump_device_f16(dump_base + "_gelu", buf_b, {Bc, 4 * Cc, Lc});
+        enc_dense_cf(prefix + ".pwconv2", buf_b, buf_d, Bc, 4 * Cc, Lc);
+        dump_device_f16(dump_base + "_pwconv2", buf_d, {Bc, Cc, Lc});
+        kernels::channel_scale_residual(cx, buf_d,
             vector_weights_.at(prefix + ".gamma"), Bc, Cc, Lc, stream_);
         dump_device_f16(dump_base + "_out", cx, {Bc, Cc, Lc});
     };
@@ -1084,16 +1058,15 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         const int HD = 64;
         const int I = Cc * 3;
         const int T = Lc;
-        kernels::transpose_fp16(cf, decoder_buf_b_, D, T, T, D, stream_);
-        __half* tx = decoder_buf_b_;
-        __half* norm = decoder_buf_c_, *qkv = decoder_buf_d_;
-        __half* q = decoder_buf_a_, *k = q + static_cast<size_t>(D) * T;
+        kernels::transpose_fp16(cf, buf_b, D, T, T, D, stream_);
+        __half* tx = buf_b;
+        __half* norm = buf_c, *qkv = buf_d;
+        __half* q = buf_a, *k = q + static_cast<size_t>(D) * T;
         __half* v = k + static_cast<size_t>(D) * T;
-        __half* attn_heads = decoder_buf_c_, *merged = decoder_buf_d_, *out = decoder_buf_a_;
+        __half* attn_heads = buf_c, *merged = buf_d, *out = buf_a;
 
-        size_t aws = static_cast<size_t>(H) * T * T + 2ULL * H * T * HD;
-        __half* attn_ws = nullptr;
-        CUDA_CHECK(cudaMalloc(&attn_ws, aws * sizeof(__half)));
+        __half* attn_ws = attn_ws_buf_.reserve(
+            kernels::prefill_attention_workspace_elems(H, T, HD));
 
         for (int l = 0; l < n_layers; ++l) {
             std::string pp = prefix + ".layers." + std::to_string(l);
@@ -1123,12 +1096,11 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         kernels::rms_norm(tx, vector_weights_.at(prefix + ".norm.weight"),
                           norm, T, D, 1e-5f, stream_);
         kernels::transpose_fp16(norm, cf, T, D, D, T, stream_);
-        cudaFree(attn_ws);
     };
 
-    __half* x  = encoder_buf_h_;
-    __half* s1 = decoder_buf_a_;
-    __half* s2 = decoder_buf_b_;
+    __half* x  = buf_h;
+    __half* s1 = buf_a;
+    __half* s2 = buf_b;
 
     // Diagnostic: dump input audio (FP16→FP32)
     {
@@ -1148,7 +1120,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
 
     // === Step 1: encoder.block.0 (conv 1→64, k=7) ===
     L = enc_conv1d("encoder.block.0", x, s1, B, 1, L, 1, 1, 1);
-    x = s1; s1 = decoder_buf_c_; s2 = decoder_buf_d_;
+    x = s1; s1 = buf_c; s2 = buf_d;
     int C = 64;
     log_half_stats("block0", x, B, C, L);
     dump_device_f16("enc_block0", x, {B, C, L});
@@ -1174,14 +1146,14 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         L = enc_conv1d(p + ".block.4", s1, s2, B, C, L, 1, 1, eb.stride);
         x = s2; C = eb.out_c;
         if (eb.idx == 4 && vector_weights_.count("encoder.block.4.block.5.norm.weight")) {
-            CUDA_CHECK(cudaMemcpyAsync(encoder_buf_h_, x,
+            CUDA_CHECK(cudaMemcpyAsync(buf_h, x,
                                        static_cast<size_t>(B) * C * L * sizeof(__half),
                                        cudaMemcpyDeviceToDevice, stream_));
-            x = encoder_buf_h_;
+            x = buf_h;
             enc_transformer_cf("encoder.block.4.block.5", x, B, C, L, 4, 512);
         }
-        s1 = (x == decoder_buf_a_) ? decoder_buf_b_ : decoder_buf_a_;
-        s2 = (x == decoder_buf_c_) ? decoder_buf_d_ : decoder_buf_c_;
+        s1 = (x == buf_a) ? buf_b : buf_a;
+        s2 = (x == buf_c) ? buf_d : buf_c;
         log_half_stats(("block" + std::to_string(eb.idx)).c_str(), x, B, C, L);
         dump_device_f16("enc_block" + std::to_string(eb.idx), x, {B, C, L});
     }
@@ -1190,7 +1162,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
     if (conv_weights_.count("encoder.block.6")) {
         enc_snake_cf("encoder.block.5", x, s1, B, C, L);
         enc_conv1d("encoder.block.6", s1, s2, B, C, L, 1, 1, 1);
-        x = s2; s1 = (x == decoder_buf_a_) ? decoder_buf_b_ : decoder_buf_a_;
+        x = s2; s1 = (x == buf_a) ? buf_b : buf_a;
         log_half_stats("block6", x, B, C, L);
         dump_device_f16("enc_block6", x, {B, C, L});
     }
@@ -1221,13 +1193,13 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
     for (int i = 0; i < 2; ++i) {
         std::string dp = "quantizer.downsample." + std::to_string(i);
         L = enc_conv1d(dp + ".0", x, s1, B, C, L, 1, 1, 2);
-        CUDA_CHECK(cudaMemcpyAsync(encoder_buf_h_, s1, static_cast<size_t>(B) * C * L * sizeof(__half),
+        CUDA_CHECK(cudaMemcpyAsync(buf_h, s1, static_cast<size_t>(B) * C * L * sizeof(__half),
                                    cudaMemcpyDeviceToDevice, stream_));
-        x = encoder_buf_h_;
+        x = buf_h;
         dump_device_f16("enc_downsample" + std::to_string(i) + "_conv", x, {B, C, L});
         enc_convnext(dp + ".1", "enc_downsample" + std::to_string(i), x, B, C, L);
-        s1 = (x == decoder_buf_a_) ? decoder_buf_b_ : decoder_buf_a_;
-        s2 = (x == decoder_buf_c_) ? decoder_buf_d_ : decoder_buf_c_;
+        s1 = (x == buf_a) ? buf_b : buf_a;
+        s2 = (x == buf_c) ? buf_d : buf_c;
         log_half_stats(("downsample" + std::to_string(i)).c_str(), x, B, C, L);
         dump_device_f16("enc_downsample" + std::to_string(i), x, {B, C, L});
     }
@@ -1261,17 +1233,15 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         if (B != 1 || C != 1024)
             throw std::runtime_error("DAC pre_module currently supports B=1,C=1024");
 
-        kernels::transpose_fp16(x, decoder_buf_b_, D, T, T, D, stream_);
-        __half* tx = decoder_buf_b_;
-        __half* norm = decoder_buf_c_, *qkv = decoder_buf_d_;
-        __half* q = decoder_buf_a_, *k = q + (size_t)D * T, *v = k + (size_t)D * T;
-        __half* attn_heads = decoder_buf_c_, *merged = decoder_buf_d_, *out = decoder_buf_a_;
+        kernels::transpose_fp16(x, buf_b, D, T, T, D, stream_);
+        __half* tx = buf_b;
+        __half* norm = buf_c, *qkv = buf_d;
+        __half* q = buf_a, *k = q + (size_t)D * T, *v = k + (size_t)D * T;
+        __half* attn_heads = buf_c, *merged = buf_d, *out = buf_a;
 
-        size_t aws = (size_t)H * T * T + 2ULL * H * T * HD;
-        __half* attn_ws = nullptr;
-        CUDA_CHECK(cudaMalloc(&attn_ws, aws * sizeof(__half)));
-        float* ffn_out_f32 = nullptr;
-        CUDA_CHECK(cudaMalloc(&ffn_out_f32, static_cast<size_t>(T) * D * sizeof(float)));
+        __half* attn_ws = attn_ws_buf_.reserve(
+            kernels::prefill_attention_workspace_elems(H, T, HD));
+        float* ffn_out_f32 = ffn_f32_buf_.reserve(static_cast<size_t>(T) * D);
 
         for (int l = 0; l < 8; ++l) {
             std::string pp = "quantizer.pre_module.layers." + std::to_string(l);
@@ -1303,8 +1273,8 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
                 if (dw.scale != nullptr) {
                     // INT8 path: compute FP16 result, then cast to FP32
                     quantized_gemm_fp16(dw.out, T, I, dw.weight, dw.scale, dw.group_size, dw.act_scale, dw.smooth_inv,
-                                        qkv, decoder_buf_c_, cublas_, stream_);
-                    kernels::f16_to_f32_cast(decoder_buf_c_, ffn_out_f32,
+                                        qkv, buf_c, int8_ws_, cublas_, stream_);
+                    kernels::f16_to_f32_cast(buf_c, ffn_out_f32,
                                              T * dw.out, stream_);
                 } else {
                     gemm_fp16_to_f32(dw.out, T, I, dw.weight, qkv, ffn_out_f32, cublas_);
@@ -1319,8 +1289,6 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         kernels::rms_norm(tx, vector_weights_.at("quantizer.pre_module.norm.weight"),
                           norm, T, D, 1e-5f, stream_);
         kernels::transpose_fp16(norm, x, T, D, D, T, stream_);
-        cudaFree(ffn_out_f32);
-        cudaFree(attn_ws);
         dump_device_f16("enc_pre_module", x, {B, D, T});
     }
 
@@ -1331,15 +1299,16 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
     return L;
 }
 
-void DACEngine::decode(const int32_t* codes, int batch_size, int code_len,
-                       float* audio, int* audio_len, int max_audio_cap) {
-
+int DACEngine::decode_block(const int32_t* codes, int batch_size, int code_len,
+                            float* audio, int max_audio_cap) {
     // ── Phase 1: GPU RVQ lookup (when codebook weights are loaded) ──────
     bool have_gpu_rvq = !gpu_codebooks_.empty() && gpu_codebooks_[0] != nullptr;
     if (have_gpu_rvq) {
         // Zero the latent accumulator
-        size_t latent_bytes = (size_t)batch_size * DAC_LATENT_DIM * code_len * sizeof(float);
-        CUDA_CHECK(cudaMemsetAsync(latent_buf_, 0, latent_bytes, stream_));
+        const size_t latent_elems =
+            static_cast<size_t>(batch_size) * DAC_LATENT_DIM * code_len;
+        float* latent = latent_buf_.reserve(latent_elems);
+        CUDA_CHECK(cudaMemsetAsync(latent, 0, latent_elems * sizeof(float), stream_));
 
         // Accumulate each codebook's contribution
         for (int cb = 0; cb < DAC_TOTAL_CODEBOOKS; cb++) {
@@ -1351,13 +1320,58 @@ void DACEngine::decode(const int32_t* codes, int batch_size, int code_len,
             kernels::rvq_step_per_codebook(cb_codes, gpu_codebooks_[cb],
                                   gpu_out_proj_w_[cb],
                                   gpu_out_proj_b_[cb],
-                                  latent_buf_, batch_size, code_len,
+                                  latent, batch_size, code_len,
                                   cb_size, DAC_CODEBOOK_DIM, DAC_LATENT_DIM, stream_);
         }
     }
 
-    (void)codes;
-    *audio_len = decode_waveform_native(batch_size, code_len, audio, max_audio_cap);
+    return decode_waveform_native(batch_size, code_len, audio, max_audio_cap);
+}
+
+void DACEngine::decode(const int32_t* codes, int batch_size, int code_len,
+                       float* audio, int* audio_len, int max_audio_cap) {
+    if (batch_size <= 0 || code_len <= 0)
+        throw std::runtime_error("DACEngine::decode: empty input");
+
+    if (code_len <= DAC_MAX_DECODE_FRAMES) {
+        *audio_len = decode_block(codes, batch_size, code_len, audio, max_audio_cap);
+    } else {
+        if (batch_size != 1)
+            throw std::runtime_error("DACEngine::decode: long inputs require batch_size=1");
+        const long long samples_per_frame = static_cast<long long>(cfg_.hop_length()) * 4;
+        const long long total = samples_per_frame * code_len;
+        if (total > max_audio_cap)
+            throw std::runtime_error("DACEngine::decode: output audio buffer is too small");
+
+        // The decoder is causal: each window starts with already-emitted frames
+        // as context and only its new samples are kept.
+        for (int emitted = 0; emitted < code_len;) {
+            const int start = std::max(0, emitted - DAC_DECODE_CONTEXT_FRAMES);
+            const int end = std::min(code_len, start + DAC_MAX_DECODE_FRAMES);
+            const int frames = end - start;
+
+            int32_t* window = window_codes_buf_.reserve(
+                static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * frames);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                window, frames * sizeof(int32_t),
+                codes + start, code_len * sizeof(int32_t),
+                frames * sizeof(int32_t), DAC_TOTAL_CODEBOOKS,
+                cudaMemcpyDeviceToDevice, stream_));
+
+            const int window_cap = static_cast<int>(samples_per_frame * frames);
+            float* window_audio = window_audio_buf_.reserve(window_cap);
+            decode_block(window, 1, frames, window_audio, window_cap);
+
+            CUDA_CHECK(cudaMemcpyAsync(
+                audio + samples_per_frame * emitted,
+                window_audio + samples_per_frame * (emitted - start),
+                static_cast<size_t>(samples_per_frame * (end - emitted)) * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream_));
+            emitted = end;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        *audio_len = static_cast<int>(total);
+    }
     spdlog::info("DACEngine::decode: {} code frames → {} samples ({:.2f}s)",
                  code_len, *audio_len,
                  static_cast<double>(*audio_len) / cfg_.sample_rate);
@@ -1388,23 +1402,23 @@ void DACEngine::encode(const float* audio, int batch_size, int audio_len,
         static_cast<size_t>(DAC_LATENT_DIM) * encoder_stage_len);
     const size_t latent_frames = static_cast<size_t>(padded_audio_len) / frame_length;
     const size_t latent_need = static_cast<size_t>(B) * DAC_LATENT_DIM * latent_frames;
-    if (half_need > encoder_buf_h_elems_) {
-        if (encoder_buf_h_) cudaFree(encoder_buf_h_);
-        CUDA_CHECK(cudaMalloc(&encoder_buf_h_, half_need * sizeof(__half)));
-        encoder_buf_h_elems_ = half_need;
-    }
-    if (latent_need > encoder_buf_elems_) {
-        if (encoder_buf_) cudaFree(encoder_buf_);
-        CUDA_CHECK(cudaMalloc(&encoder_buf_, latent_need * sizeof(float)));
-        encoder_buf_elems_ = latent_need;
-    }
+    encoder_buf_h_.reserve(half_need);
+    encoder_buf_.reserve(latent_need);
+
+    // Encoder activations require a much larger shared workspace than
+    // incremental decoding. Release it on exit so the next decode allocates only
+    // for its small VQ window instead of retaining the encoder peak.
+    struct ReleaseOnExit {
+        DACEngine* engine;
+        ~ReleaseOnExit() { engine->release_activation_buffers(); }
+    } release_on_exit{this};
 
     // Step 1: encoder forward (audio → latent z)
-    int T_code = encode_waveform_native(audio, B, audio_len, encoder_buf_);
+    int T_code = encode_waveform_native(audio, B, audio_len, encoder_buf_.get());
     // encoder_buf_ now holds latent z [B, 1024, T_code]
     if (std::getenv("FISH_DEBUG_DAC_ENCODER")) {
         std::vector<float> h_lat(static_cast<size_t>(B) * DAC_LATENT_DIM * T_code);
-        CUDA_CHECK(cudaMemcpy(h_lat.data(), encoder_buf_,
+        CUDA_CHECK(cudaMemcpy(h_lat.data(), encoder_buf_.get(),
                               h_lat.size() * sizeof(float), cudaMemcpyDeviceToHost));
         float mn = 1e30f, mx = -1e30f;
         int n_nan = 0, n_inf = 0;
@@ -1420,16 +1434,19 @@ void DACEngine::encode(const float* audio, int batch_size, int audio_len,
 
     // Step 2: RVQ quantization on GPU, copy codes back to CPU
     {
-        int32_t* d_codes;
-        size_t cb_bytes = static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * T_code * sizeof(int32_t);
-        CUDA_CHECK(cudaMalloc(&d_codes, cb_bytes));
+        const size_t cb_bytes =
+            static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * T_code * sizeof(int32_t);
+        DeviceBuffer<int32_t> codes_buf(static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * T_code);
+        int32_t* d_codes = codes_buf.get();
         CUDA_CHECK(cudaMemsetAsync(d_codes, 0, cb_bytes, stream_));
 
-        float *d_res, *d_next;
-        size_t res_b = static_cast<size_t>(B) * DAC_LATENT_DIM * T_code * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&d_res, res_b));
-        CUDA_CHECK(cudaMalloc(&d_next, res_b));
-        CUDA_CHECK(cudaMemcpyAsync(d_res, encoder_buf_, res_b, cudaMemcpyDeviceToDevice, stream_));
+        const size_t res_elems = static_cast<size_t>(B) * DAC_LATENT_DIM * T_code;
+        DeviceBuffer<float> res_buf(res_elems);
+        DeviceBuffer<float> next_buf(res_elems);
+        float* d_res = res_buf.get();
+        float* d_next = next_buf.get();
+        CUDA_CHECK(cudaMemcpyAsync(d_res, encoder_buf_.get(), res_elems * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream_));
 
         for (int cb = 0; cb < DAC_TOTAL_CODEBOOKS; cb++) {
             if (!gpu_codebooks_[cb] || !gpu_in_proj_w_[cb] || !gpu_in_proj_b_[cb] ||
@@ -1448,18 +1465,7 @@ void DACEngine::encode(const float* audio, int batch_size, int audio_len,
         }
 
         CUDA_CHECK(cudaMemcpy(codes, d_codes, cb_bytes, cudaMemcpyDeviceToHost));
-        cudaFree(d_codes); cudaFree(d_res); cudaFree(d_next);
     }
-
-    // Encoder activations require a much larger shared half workspace than
-    // incremental decoding. Release it now so the next decode allocates only
-    // for its small VQ window instead of retaining the encoder peak.
-    if (decoder_buf_a_) cudaFree(decoder_buf_a_);
-    if (decoder_buf_b_) cudaFree(decoder_buf_b_);
-    if (decoder_buf_c_) cudaFree(decoder_buf_c_);
-    if (decoder_buf_d_) cudaFree(decoder_buf_d_);
-    decoder_buf_a_ = decoder_buf_b_ = decoder_buf_c_ = decoder_buf_d_ = nullptr;
-    decoder_buf_elems_ = 0;
 
     *code_len = T_code;
     spdlog::info("DACEngine::encode: {} samples → {} code frames", audio_len, T_code);

@@ -9,7 +9,8 @@
 namespace fish::kernels {
 
 // Forward decl
-__global__ void sgemv_kernel(const __half* S, const __half* V, __half* O, int T, int D);
+__global__ void sgemv_kernel(const __half* S, const __half* V, __half* O,
+                             int T, int D, int rows, int first_row, int window);
 
 __global__ void qkv_split_heads_kernel(const __half* qkv, __half* q, __half* k, __half* v,
                                        int total, int T, int H, int D) {
@@ -131,95 +132,51 @@ __global__ void gqa_expand_kernel(
     dst[idx] = src[src_idx];
 }
 
-// Causal mask + softmax on attention scores [n_heads, T, T]
-// scores: [n_heads, T, T] head-major, modified in-place
-// sm_scale: 1/sqrt(D)
-//
-// Shared memory layout:
-//   s_row[0..T-1]               — row scores (float)
-//   s_warp[0..num_warps-1]      — warp-level scratch for cross-warp reduction
+// Causal mask + softmax on a block of query rows: scores [n_heads, rows, T],
+// where row r belongs to sequence position first_row + r.
+// sm_scale: 1/sqrt(D). Reductions read the scores from global memory twice, so
+// shared memory use does not depend on T.
 __global__ void causal_softmax_kernel(
     __half* __restrict__ scores,
-    int n_heads, int T, float sm_scale, int window)
+    int T, int rows, int first_row, float sm_scale, int window)
 {
-    int h = blockIdx.x;
-    int i = blockIdx.y;
-    int tid = threadIdx.x;
+    const int h = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int i = first_row + r;
 
-    if (h >= n_heads || i >= T) return;
+    __shared__ float s_reduce[256];
+    __half* row = scores + (static_cast<size_t>(h) * rows + r) * T;
+    const int left = (window > 0) ? max(0, i - window + 1) : 0;
 
-    extern __shared__ float s_data[];
-    float* s_row  = s_data;
-    float* s_warp = s_data + T;         // after the row buffer
-
-    int num_warps = blockDim.x / 32;    // = 8 for 256-thread blocks
-    int warp_id   = tid / 32;
-    int lane_id   = tid % 32;
-
-    // ---- Step 1: load row, apply scale + causal+window mask ----
-    int left = (window > 0) ? (i - window + 1) : 0;
-    __half* row = scores + h * T * T + i * T;
     float mx = -1e30f;
+    for (int j = left + tid; j <= i; j += blockDim.x)
+        mx = fmaxf(mx, __half2float(row[j]) * sm_scale);
+    s_reduce[tid] = mx;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] = fmaxf(s_reduce[tid], s_reduce[tid + s]);
+        __syncthreads();
+    }
+    mx = s_reduce[0];
+    __syncthreads();
+
+    float sum = 0.0f;
+    for (int j = left + tid; j <= i; j += blockDim.x)
+        sum += expf(__half2float(row[j]) * sm_scale - mx);
+    s_reduce[tid] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        __syncthreads();
+    }
+    const float inv_sum = (s_reduce[0] > 0.0f) ? (1.0f / s_reduce[0]) : 0.0f;
+
     for (int j = tid; j < T; j += blockDim.x) {
-        float v = __half2float(row[j]);
-        v = (j <= i && j >= left) ? v * sm_scale : -1e30f;
-        s_row[j] = v;
-        if (v > mx) mx = v;
-    }
-
-    // ---- Step 2: warp-level max reduction ----
-    for (int off = 16; off > 0; off /= 2) {
-        float other = __shfl_down_sync(0xffffffff, mx, off);
-        if (other > mx) mx = other;
-    }
-
-    // Write each warp's max to shared memory (lane 0 of each warp)
-    if (lane_id == 0)
-        s_warp[warp_id] = mx;
-    __syncthreads();
-
-    // ---- Step 3: block-level max reduction (one warp reads all) ----
-    if (warp_id == 0) {
-        float bm = (lane_id < num_warps) ? s_warp[lane_id] : -1e30f;
-        for (int off = 16; off > 0; off /= 2) {
-            float other = __shfl_down_sync(0xffffffff, bm, off);
-            if (other > bm) bm = other;
-        }
-        if (lane_id == 0) s_warp[0] = bm;
-    }
-    __syncthreads();
-    mx = s_warp[0];
-
-    // ---- Step 4: exp and warp-level sum ----
-    float sm = 0.f;
-    for (int j = tid; j < T; j += blockDim.x) {
-        float v = expf(s_row[j] - mx);
-        s_row[j] = v;
-        sm += v;
-    }
-    for (int off = 16; off > 0; off /= 2) {
-        sm += __shfl_down_sync(0xffffffff, sm, off);
-    }
-
-    // Write each warp's sum to shared memory (lane 0)
-    if (lane_id == 0)
-        s_warp[warp_id] = sm;
-    __syncthreads();
-
-    // ---- Step 5: block-level sum reduction ----
-    if (warp_id == 0) {
-        float bs = (lane_id < num_warps) ? s_warp[lane_id] : 0.f;
-        for (int off = 16; off > 0; off /= 2) {
-            bs += __shfl_down_sync(0xffffffff, bs, off);
-        }
-        if (lane_id == 0) s_warp[0] = bs;
-    }
-    __syncthreads();
-    float inv_sm = (s_warp[0] > 0.f) ? (1.f / s_warp[0]) : 0.f;
-
-    // ---- Step 6: normalize and write back ----
-    for (int j = tid; j < T; j += blockDim.x) {
-        row[j] = __float2half(s_row[j] * inv_sm);
+        const float p = (j >= left && j <= i)
+            ? expf(__half2float(row[j]) * sm_scale - mx) * inv_sum
+            : 0.0f;
+        row[j] = __float2half(p);
     }
 }
 
@@ -228,7 +185,7 @@ void prefill_attention_gpu(
     const __half* k,           // [n_kv, T, D] head-major
     const __half* v,           // [n_kv, T, D] head-major
     __half* out,               // [n_q, T, D] head-major
-    __half* workspace,         // scratch: n_q*T*T + n_q*T*D elements
+    __half* workspace,         // prefill_attention_workspace_elems() halves
     int n_q, int n_kv, int T, int D,
     float sm_scale,
     cublasHandle_t cublas,
@@ -238,12 +195,9 @@ void prefill_attention_gpu(
     if (T == 0 || n_q == 0) return;
 
     int gs = n_q / n_kv;
-    __half* scores     = workspace;                          // [n_q, T, T]
-    __half* expanded_k = scores + (size_t)n_q * T * T;       // [n_q, T, D]
-    __half* expanded_v = expanded_k + (size_t)n_q * T * D;   // [n_q, T, D]
-    // Check workspace size
-    size_t needed = ((size_t)n_q * T * T + 2 * (size_t)n_q * T * D) * sizeof(__half);
-    (void)needed;  // caller ensures workspace is large enough
+    __half* expanded_k = workspace;                                    // [n_q, T, D]
+    __half* expanded_v = expanded_k + static_cast<size_t>(n_q) * T * D;
+    __half* scores     = expanded_v + static_cast<size_t>(n_q) * T * D; // [n_q, rows, T]
 
     // Step 0: expand K/V for GQA
     if (n_kv < n_q) {
@@ -257,91 +211,59 @@ void prefill_attention_gpu(
         CUDA_CHECK(cudaMemcpyAsync(expanded_v, v, bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
-    // Step 1: S = Q × K^T for all heads using strided batched GEMM
-    // For each head h: Q_h is [T, D], expanded_K_h is [T, D]
-    // We want S_h = Q_h × K_h^T  →  [T, T]
-    // cuBLAS row-major trick: S = K × Q^T gives S^T, so we pass transposed.
-    // Actually: gemm_fp16(M=T, N=T, K=D, K_h, Q_h, S_h) computes Q_h × K_h^T = [T, T]
-    // But we want this for ALL heads in one batched call.
-    //
-    // Using cublasGemmStridedBatchedEx with the row-major trick:
-    //   Y[M,N] = X[M,K] × W[N,K]^T
-    //   cuBLAS(M=N, N=M, K=K, W[N,K], X[M,K], ...)
-    // For batched: strideA = N*K = T*D, strideB = M*K = T*D, strideC = M*N = T*T
-    // But we want W=K_h, X=Q_h for each head.
-    // Reusing gemm_fp16 pattern: Y = X @ W^T where X=[M,K]=[T,D], W=[N,K]=[T,D]
-    // cuBLAS(N=T, M=T, K=D, W, X, Y) with ldC=N=T
-    {
+    for (int first = 0; first < T; first += kPrefillQueryBlock) {
+        const int rows = (T - first < kPrefillQueryBlock) ? (T - first) : kPrefillQueryBlock;
+
+        // Step 1: S[h] = Q[h][first:first+rows] × K[h]^T → [rows, T] per head.
+        // cuBLAS is column-major: C(j, i) = Σ_d K(j, d) Q(i, d), so each query
+        // row is contiguous with ldc = T.
         float alpha = 1.0f, beta = 0.0f;
         CUBLAS_CHECK(cublasGemmStridedBatchedEx(cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
-            T, T, D,            // M_out=T, N_out=T, K=D
+            T, rows, D,
             &alpha,
-            expanded_k, CUDA_R_16F, D, (long long)T * D,   // A: [T,D] per head, stride T*D
-            q,          CUDA_R_16F, D, (long long)T * D,   // B: [T,D] per head, stride T*D
+            expanded_k, CUDA_R_16F, D, (long long)T * D,
+            q + static_cast<size_t>(first) * D, CUDA_R_16F, D, (long long)T * D,
             &beta,
-            scores,     CUDA_R_16F, T, (long long)T * T,   // C: [T,T] per head, stride T*T
+            scores,     CUDA_R_16F, T, (long long)T * rows,
             n_q,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-    }
 
-    // Step 2: causal mask + softmax (in-place on scores)
-    {
-        dim3 grid(n_q, T);
-        int threads = 256;
-        // s_row[T] + s_warp[num_warps] where num_warps = threads/32
-        int smem = (T + threads / 32) * static_cast<int>(sizeof(float));
-        if (smem > 48 * 1024) {
-            // Try with 32 threads (1 warp, no cross-warp reduction needed but
-            // the kernel still uses the scratch slot at s_warp[0])
-            threads = 32;
-            smem = (T + 1) * static_cast<int>(sizeof(float));
-        }
-        // Still won't fit — use 32-thread fallback with row buffer only
-        // (shared mem access in the kernel wraps, but T shouldn't be this large
-        //  for DAC usage; keep the guard to avoid launch failure.)
-        if (smem > 48 * 1024) {
-            threads = 32;
-            smem = T * static_cast<int>(sizeof(float));
-        }
-        causal_softmax_kernel<<<grid, threads, smem, stream>>>(
-            scores, n_q, T, sm_scale, window_size);
+        dim3 grid(n_q, rows);
+        // Step 2: causal mask + softmax (in-place on scores)
+        causal_softmax_kernel<<<grid, 256, 0, stream>>>(
+            scores, T, rows, first, sm_scale, window_size);
         CUDA_CHECK(cudaGetLastError());
-    }
 
-    // Step 3: O = softmax(S) × V using custom kernel (avoids cuBLAS layout bugs)
-    // For each head h: S_h is [T, T], V_h is [T, D], O_h = S_h × V_h = [T, D]
-    // Each CUDA block processes one (head, row) pair
-    {
-        dim3 grid2(n_q, T);
-        int threads2 = 128;
-        sgemv_kernel<<<grid2, threads2, 0, stream>>>(
-            scores, expanded_v, out, T, D);
+        // Step 3: O = softmax(S) × V using custom kernel (avoids cuBLAS layout bugs)
+        sgemv_kernel<<<grid, 128, 0, stream>>>(
+            scores, expanded_v, out, T, D, rows, first, window_size);
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
 // Kernel: for one head and one output row, compute O[row,:] = Σ_j S[row,j] × V[j,:]
+// Only positions inside the causal window have non-zero weight.
 __global__ void sgemv_kernel(
-    const __half* __restrict__ S,  // [n_q, T, T]
+    const __half* __restrict__ S,  // [n_q, rows, T]
     const __half* __restrict__ V,  // [n_q, T, D]
     __half* __restrict__ O,        // [n_q, T, D]
-    int T, int D)
+    int T, int D, int rows, int first_row, int window)
 {
-    int h = blockIdx.x;
-    int i = blockIdx.y;
-    int tid = threadIdx.x;
+    const int h = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int i = first_row + r;
+    const int left = (window > 0) ? max(0, i - window + 1) : 0;
 
-    if (h >= gridDim.x || i >= T) return;
-
-    const __half* S_h = S + h * T * T + i * T;
-    const __half* V_h = V + h * T * D;
-    __half* O_h = O + h * T * D + i * D;
+    const __half* S_h = S + (static_cast<size_t>(h) * rows + r) * T;
+    const __half* V_h = V + static_cast<size_t>(h) * T * D;
+    __half* O_h = O + (static_cast<size_t>(h) * T + i) * D;
 
     for (int d = tid; d < D; d += blockDim.x) {
         float acc = 0.f;
-        for (int j = 0; j < T; j++) {
-            acc += __half2float(S_h[j]) * __half2float(V_h[j * D + d]);
+        for (int j = left; j <= i; j++) {
+            acc += __half2float(S_h[j]) * __half2float(V_h[static_cast<size_t>(j) * D + d]);
         }
         O_h[d] = __float2half(acc);
     }

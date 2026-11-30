@@ -127,6 +127,7 @@ FetchContent_MakeAvailable(sentencepiece)
 
 # Core library (static lib for engine + model + server)
 add_library(fish_core STATIC
+  src/audio/wav.cc
   src/model/loader.cc
   src/model/dual_ar_config.cc
   src/model/dac_config.cc
@@ -136,6 +137,8 @@ add_library(fish_core STATIC
   src/engine/dac_engine.cc
   src/engine/scheduler.cc
   src/engine/inference_pipeline.cc
+  src/engine/semantic_sampler.cc
+  src/engine/text_split.cc
   src/server/http_server.cc
   src/server/routes.cc
 )
@@ -209,6 +212,7 @@ add_executable(test_fish
   tests/test_integration.cc
   tests/test_model_loader.cc
   tests/test_http_server_compat.cc
+  tests/test_host_logic.cc
 )
 target_link_libraries(test_fish PRIVATE fish_core GTest::gtest GTest::gtest_main)
 if(WIN32)

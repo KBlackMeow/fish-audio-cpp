@@ -25,10 +25,12 @@ std::vector<float> time_stretch(const std::vector<float>& samples,
 DecodedAudio decode_audio_bytes(const std::string& bytes,
                                 int target_rate,
                                 int default_pcm_rate = 44100,
-                                const std::string& format_hint = "auto");
+                                const std::string& format_hint = "auto",
+                                double max_seconds = 0.0);  // 0: unlimited
 DecodedAudio decode_audio_base64(const std::string& encoded,
                                   int target_rate,
                                   int default_pcm_rate = 44100,
-                                  const std::string& format_hint = "auto");
+                                  const std::string& format_hint = "auto",
+                                  double max_seconds = 0.0);
 
 }  // namespace fish::routes

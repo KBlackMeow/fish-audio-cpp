@@ -15,11 +15,13 @@
 #include "tokenizer/tokenizer.h"
 #include "utils/cuda_utils.h"
 #include "server/http_server.h"
+#include "audio/wav.h"
 #include <spdlog/spdlog.h>
 #include <cxxopts.hpp>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <filesystem>
 #include <vector>
@@ -28,7 +30,6 @@
 #include <stdexcept>
 #include <cstdint>
 #include <cmath>
-#include <numeric>
 #include <sstream>
 
 // ---------------------------------------------------------------------------
@@ -65,179 +66,21 @@ static void write_wav(const std::string& path, const float* samples, int n_sampl
     spdlog::info("WAV saved: {} ({} samples, {}Hz)", path, n_samples, sample_rate);
 }
 
-static std::vector<float> resample_sinc(const std::vector<float>& in,
-                                        int in_rate,
-                                        int out_rate) {
-    if (in_rate == out_rate || in.empty())
-        return in;
-
-    const int gcd = std::gcd(in_rate, out_rate);
-    const int orig_freq = in_rate / gcd;
-    const int new_freq = out_rate / gcd;
-    size_t out_len = static_cast<size_t>(
-        std::ceil(static_cast<double>(in.size()) * new_freq / orig_freq));
-    out_len = std::max<size_t>(out_len, 1);
-    std::vector<float> out(out_len);
-
-    constexpr double kPi = 3.14159265358979323846264338327950288;
-    constexpr int kLowpassFilterWidth = 6;
-    constexpr double kRolloff = 0.99;
-    const double base_freq = std::min(orig_freq, new_freq) * kRolloff;
-    const int width = static_cast<int>(
-        std::ceil(kLowpassFilterWidth * static_cast<double>(orig_freq) / base_freq));
-    const int kernel_width = width * 2 + orig_freq;
-    const double scale = base_freq / orig_freq;
-
-    std::vector<double> kernel(static_cast<size_t>(new_freq) * kernel_width);
-    for (int phase = 0; phase < new_freq; ++phase) {
-        for (int k = 0; k < kernel_width; ++k) {
-            const int idx = k - width;
-            double t = (static_cast<double>(idx) / orig_freq) -
-                       (static_cast<double>(phase) / new_freq);
-            t *= base_freq;
-            t = std::max(-static_cast<double>(kLowpassFilterWidth),
-                         std::min(static_cast<double>(kLowpassFilterWidth), t));
-            const double window = std::pow(std::cos(t * kPi / kLowpassFilterWidth / 2.0), 2.0);
-            const double pix = t * kPi;
-            const double s = std::abs(pix) < 1e-8 ? 1.0 : std::sin(pix) / pix;
-            kernel[static_cast<size_t>(phase) * kernel_width + k] = s * window * scale;
-        }
-    }
-
-    for (size_t i = 0; i < out_len; ++i) {
-        const int frame = static_cast<int>(i / new_freq);
-        const int phase = static_cast<int>(i % new_freq);
-        double sum = 0.0;
-        const size_t kernel_offset = static_cast<size_t>(phase) * kernel_width;
-        for (int k = 0; k < kernel_width; ++k) {
-            const int src = frame * orig_freq + k - width;
-            if (src < 0 || src >= static_cast<int>(in.size()))
-                continue;
-            sum += static_cast<double>(in[static_cast<size_t>(src)]) *
-                   kernel[kernel_offset + k];
-        }
-
-        out[i] = static_cast<float>(sum);
-    }
-    return out;
-}
-
 static std::vector<float> read_wav_mono_f32(const std::string& path, int target_rate) {
-    FILE* wf = fopen(path.c_str(), "rb");
-    if (!wf)
+    std::ifstream file(path, std::ios::binary);
+    if (!file.good())
         throw std::runtime_error("Cannot open WAV file: " + path);
+    const std::string bytes((std::istreambuf_iterator<char>(file)), {});
 
-    char riff[5] = {};
-    if (fread(riff, 1, 4, wf) != 4 || std::string(riff) != "RIFF") {
-        fclose(wf);
-        throw std::runtime_error("Not a WAV file: " + path);
+    fish::audio::Waveform wav;
+    try {
+        wav = fish::audio::parse_wav_mono(bytes);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(e.what()) + ": " + path);
     }
-    fseek(wf, 4, SEEK_CUR);
-    if (fread(riff, 1, 4, wf) != 4 || std::string(riff) != "WAVE") {
-        fclose(wf);
-        throw std::runtime_error("Not a WAVE file: " + path);
-    }
-
-    uint16_t audio_fmt = 0, channels = 0, bits = 0, block_align = 0;
-    uint32_t sample_rate = 0;
-    std::vector<uint8_t> data;
-    bool have_fmt = false;
-
-    while (true) {
-        char ck[5] = {};
-        uint32_t ck_sz = 0;
-        if (fread(ck, 1, 4, wf) != 4)
-            break;
-        if (fread(&ck_sz, 4, 1, wf) != 1)
-            break;
-
-        std::string name(ck, 4);
-        if (name == "fmt ") {
-            if (ck_sz < 16) {
-                fclose(wf);
-                throw std::runtime_error("Invalid WAV fmt chunk: " + path);
-            }
-            uint32_t byte_rate = 0;
-            fread(&audio_fmt, 2, 1, wf);
-            fread(&channels, 2, 1, wf);
-            fread(&sample_rate, 4, 1, wf);
-            fread(&byte_rate, 4, 1, wf);
-            fread(&block_align, 2, 1, wf);
-            fread(&bits, 2, 1, wf);
-            if (ck_sz > 16)
-                fseek(wf, ck_sz - 16, SEEK_CUR);
-            have_fmt = true;
-        } else if (name == "data") {
-            data.resize(ck_sz);
-            if (ck_sz && fread(data.data(), 1, ck_sz, wf) != ck_sz) {
-                fclose(wf);
-                throw std::runtime_error("Truncated WAV data: " + path);
-            }
-        } else {
-            fseek(wf, ck_sz, SEEK_CUR);
-        }
-
-        if (ck_sz & 1)
-            fseek(wf, 1, SEEK_CUR);
-        if (have_fmt && !data.empty())
-            break;
-    }
-    fclose(wf);
-
-    if (!have_fmt || data.empty())
-        throw std::runtime_error("WAV missing fmt or data chunk: " + path);
-    bool is_pcm = (audio_fmt == 1) && (bits == 8 || bits == 16 || bits == 32);
-    bool is_float = (audio_fmt == 3) && (bits == 32);
-    if ((!is_pcm && !is_float) || channels == 0) {
-        throw std::runtime_error(
-            "Unsupported WAV format for native reference audio: " + path +
-            " (need PCM s8/s16/s32 or IEEE float32, got fmt=" +
-            std::to_string(audio_fmt) + " bits=" + std::to_string(bits) + ")");
-    }
-    int frames = static_cast<int>(data.size() / block_align);
-    std::vector<float> mono(frames);
-
-    if (is_float) {
-        // IEEE float32
-        const float* fpcm = reinterpret_cast<const float*>(data.data());
-        for (int i = 0; i < frames; ++i) {
-            float sum = 0.0f;
-            for (int ch = 0; ch < channels; ++ch)
-                sum += fpcm[i * channels + ch];
-            mono[i] = sum / channels;
-        }
-    } else if (bits == 32) {
-        // s32 PCM
-        const int32_t* pcm = reinterpret_cast<const int32_t*>(data.data());
-        for (int i = 0; i < frames; ++i) {
-            float sum = 0.0f;
-            for (int ch = 0; ch < channels; ++ch)
-                sum += static_cast<float>(pcm[i * channels + ch]) / 2147483648.0f;
-            mono[i] = sum / channels;
-        }
-    } else if (bits == 16) {
-        // s16 PCM
-        const int16_t* pcm = reinterpret_cast<const int16_t*>(data.data());
-        for (int i = 0; i < frames; ++i) {
-            float sum = 0.0f;
-            for (int ch = 0; ch < channels; ++ch)
-                sum += static_cast<float>(pcm[i * channels + ch]) / 32768.0f;
-            mono[i] = sum / channels;
-        }
-    } else {
-        // s8 PCM (unsigned)
-        const uint8_t* pcm = reinterpret_cast<const uint8_t*>(data.data());
-        for (int i = 0; i < frames; ++i) {
-            float sum = 0.0f;
-            for (int ch = 0; ch < channels; ++ch)
-                sum += (static_cast<float>(pcm[i * channels + ch]) - 128.0f) / 128.0f;
-            mono[i] = sum / channels;
-        }
-    }
-
-    auto out = resample_sinc(mono, static_cast<int>(sample_rate), target_rate);
+    auto out = fish::audio::resample_sinc(wav.samples, wav.sample_rate, target_rate);
     spdlog::info("Read WAV: {} input={}Hz samples={} -> {}Hz samples={}",
-                 path, sample_rate, mono.size(), target_rate, out.size());
+                 path, wav.sample_rate, wav.samples.size(), target_rate, out.size());
     return out;
 }
 
@@ -262,6 +105,9 @@ static RefCodes read_ref_codes(const std::string& path) {
     if (out.num_codebooks <= 0 || out.code_len <= 0)
         throw std::runtime_error("Invalid ref codes header: " + path);
 
+    if (out.num_codebooks > 64 || out.code_len > (1 << 20))
+        throw std::runtime_error("Implausible ref codes header: " + path);
+
     const size_t n = static_cast<size_t>(out.num_codebooks) * out.code_len;
     out.codes.resize(n);
     if (!f.read(reinterpret_cast<char*>(out.codes.data()), n * sizeof(int32_t)))
@@ -273,14 +119,21 @@ static void append_ids(std::vector<int32_t>& out, const std::vector<int>& ids) {
     for (int id : ids) out.push_back(static_cast<int32_t>(id));
 }
 
-static std::string build_reference_prompt_file(
+// Prompt tensor kept in memory, so concurrent CLI runs cannot overwrite each
+// other's files.
+struct ReferencePrompt {
+    std::vector<int32_t> tensor;  // [(num_codebooks+1) * length]
+    int num_codebooks = 0;
+    int length = 0;
+};
+
+static ReferencePrompt build_reference_prompt(
     fish::Tokenizer& tokenizer,
     const fish::DualARConfig& cfg,
     const std::string& target_text,
     const std::string& ref_text,
-    const std::string& ref_codes_path
+    const RefCodes& ref
 ) {
-    RefCodes ref = read_ref_codes(ref_codes_path);
     if (ref.num_codebooks != cfg.num_codebooks) {
         throw std::runtime_error(
             "Ref codes num_codebooks does not match DualAR config: " +
@@ -314,21 +167,9 @@ static std::string build_reference_prompt_file(
         }
     }
 
-    auto tmp_dir = std::filesystem::temp_directory_path() / "fish-audio-cpp";
-    std::filesystem::create_directories(tmp_dir);
-    std::string prompt_path = (tmp_dir / "reference_prompt.bin").string();
-    std::ofstream pf(prompt_path, std::ios::binary);
-    if (!pf.good())
-        throw std::runtime_error("Cannot write prompt file: " + prompt_path);
-    int32_t hdr[2] = {ref.num_codebooks, prompt_len};
-    pf.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    pf.write(reinterpret_cast<const char*>(prompt.data()), prompt.size() * sizeof(int32_t));
-    if (!pf.good())
-        throw std::runtime_error("Failed writing prompt file: " + prompt_path);
-
-    spdlog::info("Built C++ reference prompt: {} ({} codebooks, {} tokens, ref frames={})",
-                 prompt_path, ref.num_codebooks, prompt_len, ref.code_len);
-    return prompt_path;
+    spdlog::info("Built C++ reference prompt ({} codebooks, {} tokens, ref frames={})",
+                 ref.num_codebooks, prompt_len, ref.code_len);
+    return {std::move(prompt), ref.num_codebooks, prompt_len};
 }
 
 // Resolve model file path.  Directory layout:
@@ -469,8 +310,14 @@ static int run_main(int argc, char* argv[]) {
         ("decode-codes", "Decode VQ codes file to WAV (roundtrip test)", cxxopts::value<std::string>()->default_value(""))
         ("server",          "Run in HTTP server mode instead of CLI",
          cxxopts::value<bool>()->default_value("false"))
-        ("host",            "Server bind address",
-         cxxopts::value<std::string>()->default_value("0.0.0.0"))
+        ("host",            "Server bind address (0.0.0.0 exposes it to the network)",
+         cxxopts::value<std::string>()->default_value("127.0.0.1"))
+        ("api-key",         "Require 'Authorization: Bearer <key>' (or set FISH_API_KEY)",
+         cxxopts::value<std::string>()->default_value(""))
+        ("cors-origin",     "Allow browser requests from this origin (default: none)",
+         cxxopts::value<std::string>()->default_value(""))
+        ("max-pending",     "Server requests admitted at once before returning 503",
+         cxxopts::value<int>()->default_value("8"))
         ("port",            "Server port",
          cxxopts::value<int>()->default_value("8080"))
         ("h,help",         "Print usage")
@@ -500,6 +347,16 @@ static int run_main(int argc, char* argv[]) {
     const std::string server_host  = args["host"].as<std::string>();
     const int         server_port  = args["port"].as<int>();
     const std::string dtype_override = args["dtype"].as<std::string>();
+    std::string       api_key = args["api-key"].as<std::string>();
+    if (api_key.empty()) {
+        if (const char* env = std::getenv("FISH_API_KEY")) api_key = env;
+    }
+    const std::string cors_origin = args["cors-origin"].as<std::string>();
+    const int         max_pending = args["max-pending"].as<int>();
+    if (max_tokens <= 0)
+        throw std::runtime_error("--max-tokens must be positive");
+    if (max_pending <= 0 || max_pending > 256)
+        throw std::runtime_error("--max-pending must be in [1, 256]");
 
     spdlog::info("=== Fish Audio S2 Pro TTS ===");
     spdlog::info("  model-dir : {}", model_dir);
@@ -624,7 +481,8 @@ static int run_main(int argc, char* argv[]) {
         if (!cf.read(reinterpret_cast<char*>(hdr), sizeof(hdr)))
             throw std::runtime_error("Codes file too small: " + decode_codes);
         int n_cb = hdr[0], code_len = hdr[1];
-        if (n_cb <= 0 || code_len <= 0)
+        // The decoder reads exactly DAC_TOTAL_CODEBOOKS rows.
+        if (n_cb != fish::DAC_TOTAL_CODEBOOKS || code_len <= 0 || code_len > (1 << 18))
             throw std::runtime_error("Invalid codes header: " + decode_codes);
         std::vector<int32_t> codes(static_cast<size_t>(n_cb) * code_len);
         if (!cf.read(reinterpret_cast<char*>(codes.data()),
@@ -638,7 +496,7 @@ static int run_main(int argc, char* argv[]) {
         size_t cb_bytes = static_cast<size_t>(n_cb) * code_len * sizeof(int32_t);
         CUDA_CHECK(cudaMalloc(&d_codes, cb_bytes));
         CUDA_CHECK(cudaMemcpy(d_codes, codes.data(), cb_bytes, cudaMemcpyHostToDevice));
-        int max_audio = code_len * 2048 * 2;
+        const int max_audio = code_len * dac_cfg.hop_length() * 4;
         CUDA_CHECK(cudaMalloc(&d_audio, max_audio * sizeof(float)));
 
         int audio_len = 0;
@@ -665,6 +523,7 @@ static int run_main(int argc, char* argv[]) {
     if (!tokenizer->load(model_dir))
         throw std::runtime_error("Failed to load tokenizer");
 
+    ReferencePrompt ref_prompt;
     if (!ref_audio.empty() && !ref_text.empty()) {
         // Auto-encode reference audio and build prompt.
         std::vector<float> audio_f32 = read_wav_mono_f32(ref_audio, dac_cfg.sample_rate);
@@ -684,29 +543,22 @@ static int run_main(int argc, char* argv[]) {
         // 3. Encode
         spdlog::info("Encoding reference audio: {} samples", n_samples);
         int max_cb = (n_samples / (dac_cfg.hop_length() * 4)) + 16;
-        std::vector<int32_t> ref_cb(fish::DAC_TOTAL_CODEBOOKS * max_cb);
-        int cb_len = 0;
-        dac->encode(audio_f32.data(), 1, n_samples, ref_cb.data(), &cb_len);
+        RefCodes ref;
+        ref.num_codebooks = fish::DAC_TOTAL_CODEBOOKS;
+        ref.codes.resize(static_cast<size_t>(fish::DAC_TOTAL_CODEBOOKS) * max_cb);
+        dac->encode(audio_f32.data(), 1, n_samples, ref.codes.data(), &ref.code_len);
+        ref.codes.resize(static_cast<size_t>(ref.num_codebooks) * ref.code_len);
 
-        // 4. Write to temp file and build prompt
-        auto tmp_dir2 = std::filesystem::temp_directory_path() / "fish-audio-cpp";
-        std::filesystem::create_directories(tmp_dir2);
-        std::string tmp_codes = (tmp_dir2 / "ref_auto_codes.bin").string();
-        std::ofstream cf(tmp_codes, std::ios::binary);
-        int32_t hdr2[2] = {fish::DAC_TOTAL_CODEBOOKS, cb_len};
-        cf.write(reinterpret_cast<const char*>(hdr2), sizeof(hdr2));
-        cf.write(reinterpret_cast<const char*>(ref_cb.data()),
-                 static_cast<size_t>(fish::DAC_TOTAL_CODEBOOKS) * cb_len * sizeof(int32_t));
-        cf.close();
-
-        prompt_file = build_reference_prompt_file(*tokenizer, dual_ar_cfg, text, resolved_ref_text, tmp_codes);
+        // 4. Build the prompt in memory
+        ref_prompt = build_reference_prompt(*tokenizer, dual_ar_cfg, text, resolved_ref_text, ref);
     }
 
     if (!ref_codes.empty())
-        prompt_file = build_reference_prompt_file(*tokenizer, dual_ar_cfg, text, ref_text, ref_codes);
+        ref_prompt = build_reference_prompt(
+            *tokenizer, dual_ar_cfg, text, ref_text, read_ref_codes(ref_codes));
 
-    int prompt_context_len = 256;
-    if (!prompt_file.empty()) {
+    int prompt_context_len = std::max(256, ref_prompt.length);
+    if (!prompt_file.empty() && ref_prompt.tensor.empty()) {
         std::ifstream pf(prompt_file, std::ios::binary);
         int32_t hdr[2] = {0, 0};
         if (pf.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
@@ -747,13 +599,30 @@ static int run_main(int argc, char* argv[]) {
         fish::HttpServer::Config srv_cfg;
         srv_cfg.host = server_host;
         srv_cfg.port = server_port;
+        srv_cfg.api_key = api_key;
+        srv_cfg.cors_origin = cors_origin;
+        srv_cfg.max_pending = max_pending;
+        const bool loopback = server_host == "127.0.0.1" || server_host == "localhost" ||
+                              server_host == "::1";
+        if (!loopback && api_key.empty())
+            spdlog::warn("Listening on {} without an API key: anyone who can reach "
+                         "this address can use the server", server_host);
         fish::HttpServer srv(srv_cfg, &pipeline);
         spdlog::info("Starting HTTP server on {}:{}", server_host, server_port);
-        srv.start();  // blocking
+        if (!srv.start()) {  // blocking
+            cudnnDestroy(cudnn);
+            cublasDestroy(cublas);
+            cudaStreamDestroy(stream);
+            return 1;
+        }
         // server stopped -- cleanup below
     } else {
         fish::TTSOutput result;
-        if (!prompt_file.empty()) {
+        if (!ref_prompt.tensor.empty()) {
+            result = pipeline.run_with_prompt(ref_prompt.tensor, ref_prompt.num_codebooks,
+                                              ref_prompt.length, max_tokens, temperature,
+                                              top_p, top_k, seed);
+        } else if (!prompt_file.empty()) {
             spdlog::info("Using pre-built prompt file: {}", prompt_file);
             result = pipeline.run_with_prompt_file(prompt_file, max_tokens, temperature, top_p, top_k, seed);
         } else {

@@ -28,6 +28,8 @@ struct Tokenizer::Impl {
 
 namespace {
 
+constexpr std::size_t kMaxBpeCacheEntries = 100000;
+
 std::string utf8_encode(uint32_t cp) {
     std::string out;
     if (cp <= 0x7F) {
@@ -427,6 +429,9 @@ std::vector<int> Tokenizer::encode_native(const std::string& text) const {
                         throw std::runtime_error("Tokenizer BPE piece not in vocab: " + part);
                     cached_ids.push_back(vit->second);
                 }
+                // Bound memory under arbitrary server input.
+                if (sp_impl_->bpe_cache.size() >= kMaxBpeCacheEntries)
+                    sp_impl_->bpe_cache.clear();
                 sp_impl_->bpe_cache.emplace(byte_token, cached_ids);
                 ids.insert(ids.end(), cached_ids.begin(), cached_ids.end());
             }

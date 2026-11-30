@@ -1,30 +1,19 @@
 // src/server/routes.cc — shared route utilities for the HTTP TTS server
 #include "server/routes.h"
+#include "audio/wav.h"
+#include "utils/errors.h"
 #include <httplib.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <numeric>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 namespace fish::routes {
 
 namespace {
-
-uint16_t read_le16(const std::string& s, size_t off) {
-    if (off + 2 > s.size()) throw std::runtime_error("Truncated WAV header");
-    return static_cast<uint16_t>(static_cast<unsigned char>(s[off]) |
-           (static_cast<unsigned char>(s[off + 1]) << 8));
-}
-
-uint32_t read_le32(const std::string& s, size_t off) {
-    if (off + 4 > s.size()) throw std::runtime_error("Truncated WAV header");
-    return static_cast<uint32_t>(static_cast<unsigned char>(s[off]) |
-           (static_cast<unsigned char>(s[off + 1]) << 8) |
-           (static_cast<unsigned char>(s[off + 2]) << 16) |
-           (static_cast<unsigned char>(s[off + 3]) << 24));
-}
 
 void append_le16(std::string& out, uint16_t v) {
     out.push_back(static_cast<char>(v & 0xff));
@@ -138,96 +127,41 @@ std::vector<float> time_stretch_impl(const std::vector<float>& samples,
     return output;
 }
 
-DecodedAudio decode_wav_bytes(const std::string& bytes, int target_rate) {
-    if (!is_wav_bytes(bytes))
-        throw std::runtime_error("Reference audio is not a WAV file");
+// Checked before resampling, so an over-long clip is never expanded in memory.
+void check_duration(size_t samples, int sample_rate, double max_seconds) {
+    if (max_seconds <= 0.0) return;
+    const double seconds = static_cast<double>(samples) / sample_rate;
+    if (seconds <= max_seconds) return;
+    std::ostringstream message;
+    message << std::fixed << std::setprecision(1)
+            << "参考音频过长：当前 " << seconds
+            << " 秒，最大允许 " << max_seconds << " 秒。请截取后重试。";
+    throw InvalidRequest(message.str());
+}
 
-    uint16_t audio_fmt = 0;
-    uint16_t channels = 0;
-    uint16_t bits = 0;
-    uint16_t block_align = 0;
-    uint32_t sample_rate = 0;
-    size_t data_off = 0;
-    size_t data_size = 0;
-
-    for (size_t off = 12; off + 8 <= bytes.size();) {
-        std::string name = bytes.substr(off, 4);
-        uint32_t chunk_size = read_le32(bytes, off + 4);
-        size_t payload = off + 8;
-        if (payload + chunk_size > bytes.size())
-            throw std::runtime_error("Truncated WAV chunk");
-
-        if (name == "fmt ") {
-            if (chunk_size < 16)
-                throw std::runtime_error("Invalid WAV fmt chunk");
-            audio_fmt = read_le16(bytes, payload);
-            channels = read_le16(bytes, payload + 2);
-            sample_rate = read_le32(bytes, payload + 4);
-            block_align = read_le16(bytes, payload + 12);
-            bits = read_le16(bytes, payload + 14);
-        } else if (name == "data") {
-            data_off = payload;
-            data_size = chunk_size;
-        }
-
-        off = payload + chunk_size + (chunk_size & 1u);
-    }
-
-    if (!audio_fmt || !channels || !sample_rate || !block_align || !data_size)
-        throw std::runtime_error("WAV missing fmt or data chunk");
-
-    bool is_pcm = audio_fmt == 1 && (bits == 8 || bits == 16 || bits == 32);
-    bool is_float = audio_fmt == 3 && bits == 32;
-    if (!is_pcm && !is_float)
-        throw std::runtime_error("Unsupported WAV reference audio format");
-
-    int frames = static_cast<int>(data_size / block_align);
-    std::vector<float> mono(frames);
-    const char* data = bytes.data() + data_off;
-
-    for (int i = 0; i < frames; ++i) {
-        float sum = 0.0f;
-        for (int ch = 0; ch < channels; ++ch) {
-            size_t off = static_cast<size_t>(i) * block_align +
-                         static_cast<size_t>(ch) * (bits / 8);
-            if (is_float) {
-                float v;
-                std::memcpy(&v, data + off, sizeof(float));
-                sum += v;
-            } else if (bits == 32) {
-                int32_t v;
-                std::memcpy(&v, data + off, sizeof(int32_t));
-                sum += static_cast<float>(v) / 2147483648.0f;
-            } else if (bits == 16) {
-                int16_t v;
-                std::memcpy(&v, data + off, sizeof(int16_t));
-                sum += static_cast<float>(v) / 32768.0f;
-            } else {
-                uint8_t v = static_cast<uint8_t>(data[off]);
-                sum += (static_cast<float>(v) - 128.0f) / 128.0f;
-            }
-        }
-        mono[i] = sanitize_sample(sum / channels);
-    }
-
+DecodedAudio finish_decoding(std::vector<float> samples, int source_rate, int target_rate,
+                             double max_seconds, const char* format) {
+    audio::validate_sample_rate(source_rate);
+    check_duration(samples.size(), source_rate, max_seconds);
     DecodedAudio decoded;
-    decoded.sample_rate = target_rate > 0 ? target_rate : static_cast<int>(sample_rate);
-    decoded.samples = resample_linear(mono, static_cast<int>(sample_rate), decoded.sample_rate);
-    decoded.format = "wav";
+    decoded.sample_rate = target_rate > 0 ? target_rate : source_rate;
+    decoded.samples = audio::resample_sinc(samples, source_rate, decoded.sample_rate);
+    for (float& sample : decoded.samples)
+        sample = sanitize_sample(sample);  // sinc filtering can overshoot
+    decoded.format = format;
     return decoded;
 }
 
-DecodedAudio decode_pcm_f32_bytes(const std::string& bytes, int sample_rate) {
+DecodedAudio decode_pcm_f32_bytes(const std::string& bytes, int source_rate,
+                                  int target_rate, double max_seconds) {
     if (bytes.size() % sizeof(float) != 0)
-        throw std::runtime_error("float32 PCM reference audio byte length is not divisible by 4");
-    DecodedAudio decoded;
-    decoded.sample_rate = sample_rate;
-    decoded.format = "pcm_f32";
-    decoded.samples.resize(bytes.size() / sizeof(float));
-    std::memcpy(decoded.samples.data(), bytes.data(), bytes.size());
-    for (float& sample : decoded.samples)
+        throw InvalidRequest("float32 PCM reference audio byte length is not divisible by 4");
+    std::vector<float> samples(bytes.size() / sizeof(float));
+    std::memcpy(samples.data(), bytes.data(), bytes.size());
+    for (float& sample : samples)
         sample = sanitize_sample(sample);
-    return decoded;
+    return finish_decoding(std::move(samples), source_rate, target_rate,
+                           max_seconds, "pcm_f32");
 }
 
 }  // namespace
@@ -242,7 +176,8 @@ std::vector<float> time_stretch(const std::vector<float>& samples,
 std::string error_json(const std::string& msg) {
     nlohmann::json j;
     j["error"] = msg;
-    return j.dump();
+    // Messages may quote client bytes that are not valid UTF-8.
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string sse_event(const std::string& type, const nlohmann::json& data) {
@@ -339,21 +274,36 @@ std::string encode_wav_bytes(const float* samples, int n_samples, int sample_rat
 DecodedAudio decode_audio_bytes(const std::string& bytes,
                                 int target_rate,
                                 int default_pcm_rate,
-                                const std::string& format_hint) {
+                                const std::string& format_hint,
+                                double max_seconds) {
     if (bytes.empty())
-        throw std::runtime_error("Reference audio decoded to empty bytes");
-    if (format_hint == "wav" || (format_hint == "auto" && is_wav_bytes(bytes)))
-        return decode_wav_bytes(bytes, target_rate);
-    if (format_hint == "pcm_f32" || format_hint == "float32" || format_hint == "auto")
-        return decode_pcm_f32_bytes(bytes, default_pcm_rate > 0 ? default_pcm_rate : target_rate);
-    throw std::runtime_error("Unsupported reference audio format: " + format_hint);
+        throw InvalidRequest("Reference audio decoded to empty bytes");
+    try {
+        if (format_hint == "wav" || (format_hint == "auto" && is_wav_bytes(bytes))) {
+            audio::Waveform wav = audio::parse_wav_mono(bytes);
+            return finish_decoding(std::move(wav.samples), wav.sample_rate, target_rate,
+                                   max_seconds, "wav");
+        }
+        if (format_hint == "pcm_f32" || format_hint == "float32" || format_hint == "auto") {
+            return decode_pcm_f32_bytes(
+                bytes, default_pcm_rate > 0 ? default_pcm_rate : target_rate,
+                target_rate, max_seconds);
+        }
+    } catch (const InvalidRequest&) {
+        throw;
+    } catch (const std::runtime_error& e) {
+        throw InvalidRequest(e.what());
+    }
+    throw InvalidRequest("Unsupported reference audio format: " + format_hint);
 }
 
 DecodedAudio decode_audio_base64(const std::string& encoded,
                                   int target_rate,
                                   int default_pcm_rate,
-                                  const std::string& format_hint) {
-    return decode_audio_bytes(base64_decode(encoded), target_rate, default_pcm_rate, format_hint);
+                                  const std::string& format_hint,
+                                  double max_seconds) {
+    return decode_audio_bytes(base64_decode(encoded), target_rate, default_pcm_rate,
+                              format_hint, max_seconds);
 }
 
 }  // namespace fish::routes

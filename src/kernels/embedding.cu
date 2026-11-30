@@ -95,4 +95,72 @@ void decode_embedding_lookup(
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void prefill_embedding_kernel(
+    const int32_t* __restrict__ prompt,
+    const __half* __restrict__ text_table,
+    const __half* __restrict__ codebook_table,
+    __half* __restrict__ output,
+    int total,
+    int T,
+    int dim,
+    int vocab_size,
+    int active_codebooks,
+    int num_codebooks,
+    int codebook_size,
+    int semantic_begin_id,
+    int semantic_end_id,
+    float semantic_scale)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int t = idx / dim;
+    int d = idx % dim;
+
+    const int token = prompt[t];
+    const int row = (token < 0 || token >= vocab_size) ? 0 : token;
+    __half value = text_table[static_cast<size_t>(row) * dim + d];
+
+    // Code 0 is a valid DAC code, so voice positions are identified by the
+    // semantic token in row 0, not by non-zero codes.
+    if (active_codebooks > 0 && token >= semantic_begin_id && token <= semantic_end_id) {
+        const int limit = num_codebooks * codebook_size;
+        for (int cb = 0; cb < active_codebooks; ++cb) {
+            int entry = prompt[static_cast<size_t>(cb + 1) * T + t] + cb * codebook_size;
+            if (entry < 0 || entry >= limit) entry = 0;
+            value = __float2half(__half2float(value) +
+                __half2float(codebook_table[static_cast<size_t>(entry) * dim + d]));
+        }
+        value = __float2half(__half2float(value) *
+            __half2float(__float2half(semantic_scale)));
+    }
+    output[idx] = value;
+}
+
+void prefill_embedding_lookup(
+    const int32_t* prompt,
+    const __half* text_table,
+    const __half* codebook_table,
+    __half* output,
+    int T,
+    int rows,
+    int dim,
+    int vocab_size,
+    int num_codebooks,
+    int codebook_size,
+    int semantic_begin_id,
+    int semantic_end_id,
+    float semantic_scale,
+    cudaStream_t stream)
+{
+    const int active = rows - 1 < num_codebooks ? rows - 1 : num_codebooks;
+    int threads = 256;
+    int total = T * dim;
+    int blocks = (total + threads - 1) / threads;
+    prefill_embedding_kernel<<<blocks, threads, 0, stream>>>(
+        prompt, text_table, codebook_table, output, total, T, dim, vocab_size,
+        active, num_codebooks, codebook_size, semantic_begin_id, semantic_end_id,
+        semantic_scale);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace fish::kernels

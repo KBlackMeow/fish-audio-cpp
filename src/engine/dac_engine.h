@@ -2,9 +2,12 @@
 #pragma once
 #include "model/dac_config.h"
 #include "model/loader.h"
+#include "kernels/int8_workspace.h"
+#include "utils/device_buffer.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -22,6 +25,10 @@ static constexpr int DAC_CODEBOOK_DIM = 8;     // internal dimension of each cod
 static constexpr int DAC_LATENT_DIM = 1024;    // dimension output by out_proj (decoder input)
 static constexpr int DAC_SEMANTIC_CODEBOOK_SIZE = 4096;
 static constexpr int DAC_ACOUSTIC_CODEBOOK_SIZE = 1024;
+// Longer inputs are decoded in overlapping windows to bound memory use
+// (decoder workspace is about 2 MB per frame).
+static constexpr int DAC_MAX_DECODE_FRAMES = 1024;
+static constexpr int DAC_DECODE_CONTEXT_FRAMES = 256;
 
 class DACEngine {
 public:
@@ -40,6 +47,9 @@ public:
     //   audio:          [B, T_audio] on GPU (float32) — caller allocates
     //   audio_len:      set to actual number of samples on return
     //   max_audio_cap:  maximum samples the caller allocated in `audio`
+    //
+    // Up to DAC_MAX_DECODE_FRAMES are decoded in one pass. Longer inputs
+    // (batch size 1) use windows with DAC_DECODE_CONTEXT_FRAMES of left context.
     //
     // Pure C++ path. The RVQ stage is implemented; the convolutional decoder
     // must be present in the converted dac.bin weights.
@@ -79,7 +89,7 @@ private:
 
     // Workspace for RVQ decode:
     //   latent_buf_: [B, DAC_LATENT_DIM, T] accumulator (FP32 then converted to FP16)
-    float* latent_buf_ = nullptr;
+    DeviceBuffer<float> latent_buf_;
 
     struct ConvWeight {
         __half* weight = nullptr;
@@ -104,19 +114,34 @@ private:
     std::unordered_map<std::string, ConvWeight> conv_weights_;
     std::unordered_map<std::string, DenseWeight> dense_weights_;
     std::unordered_map<std::string, __half*> vector_weights_;
-    __half* decoder_buf_a_ = nullptr;
-    __half* decoder_buf_b_ = nullptr;
-    __half* decoder_buf_c_ = nullptr;
-    __half* decoder_buf_d_ = nullptr;
-    size_t decoder_buf_elems_ = 0;
+    // Activation buffers shared by decoder and encoder
+    DeviceBuffer<__half> decoder_buf_a_;
+    DeviceBuffer<__half> decoder_buf_b_;
+    DeviceBuffer<__half> decoder_buf_c_;
+    DeviceBuffer<__half> decoder_buf_d_;
+
+    // Per-operator scratch, reused so decoding does not allocate per convolution
+    DeviceBuffer<__half> conv_pad_buf_;    // left-padded convolution input
+    DeviceBuffer<__half> conv_full_buf_;   // uncropped transposed convolution output
+    DeviceBuffer<uint8_t> conv_ws_buf_;    // cuDNN workspace
+    DeviceBuffer<__half> attn_ws_buf_;     // transformer attention workspace
+    DeviceBuffer<float> ffn_f32_buf_;      // encoder pre_module FP32 FFN output
+    DeviceBuffer<float> input_audio_buf_;  // padded encoder input
+
+    // Chunked decoding
+    DeviceBuffer<int32_t> window_codes_buf_;
+    DeviceBuffer<float> window_audio_buf_;
 
     // Encoder workspace
-    __half* encoder_buf_h_ = nullptr;   // FP16 scratch for encoder forward pass
-    float* encoder_buf_ = nullptr;      // FP32 scratch for RVQ residual
-    size_t encoder_buf_h_elems_ = 0;
-    size_t encoder_buf_elems_ = 0;
+    DeviceBuffer<__half> encoder_buf_h_;  // FP16 scratch for encoder forward pass
+    DeviceBuffer<float> encoder_buf_;     // FP32 latent
+    kernels::Int8Workspace int8_ws_;
 
     void load_decoder_weights();
+    // Free everything sized by the longest input (called after encoding).
+    void release_activation_buffers();
+    int decode_block(const int32_t* codes, int batch_size, int code_len,
+                     float* audio, int max_audio_cap);
     int decode_waveform_native(int batch_size, int code_len, float* audio, int max_audio_cap);
     int encode_waveform_native(const float* audio, int batch_size, int audio_len,
                                float* latent_out);

@@ -42,6 +42,7 @@ private:
     size_t mapped_size_ = 0;
     std::unordered_map<std::string, TensorHeader> headers_;
     uint64_t data_section_offset_ = 0;  // file offset to start of tensor data (for validation/logging)
+    bool pinned_ = false;
 };
 
 }  // namespace fish

@@ -1,5 +1,6 @@
 // tests/test_kernels.cu — unit tests for all GPU kernels
 #include "kernels/kernels.h"
+#include "utils/device_buffer.h"
 #include "utils/cuda_utils.h"
 #include <gtest/gtest.h>
 #include <cuda_runtime.h>
@@ -115,6 +116,102 @@ TEST_F(KernelTest, PrefillAttentionMatchesCausalWindowReference) {
     CUBLAS_CHECK(cublasDestroy(cublas));
     CUDA_CHECK(cudaFree(dq)); CUDA_CHECK(cudaFree(dk)); CUDA_CHECK(cudaFree(dv));
     CUDA_CHECK(cudaFree(dout)); CUDA_CHECK(cudaFree(dws));
+}
+
+// Query rows are processed in blocks of kPrefillQueryBlock; cover more than one
+// block, with the workspace sized by the helper.
+TEST_F(KernelTest, PrefillAttentionSpansMultipleQueryBlocks) {
+    constexpr int H = 2, T = kPrefillQueryBlock * 2 + 37, D = 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const size_t n = static_cast<size_t>(H) * T * D;
+
+    for (int window : {0, 128}) {
+        std::vector<float> qf(n), kf(n), vf(n);
+        std::vector<__half> qh(n), kh(n), vh(n);
+        for (size_t i = 0; i < n; ++i) {
+            qh[i] = to_half(std::sin(static_cast<float>(i) * 0.13f) * 0.7f);
+            kh[i] = to_half(std::cos(static_cast<float>(i) * 0.11f) * 0.6f);
+            vh[i] = to_half(std::sin(static_cast<float>(i) * 0.17f) * 0.5f);
+            qf[i] = to_float(qh[i]);
+            kf[i] = to_float(kh[i]);
+            vf[i] = to_float(vh[i]);
+        }
+        DeviceBuffer<__half> dq(n), dk(n), dv(n), dout(n);
+        DeviceBuffer<__half> dws(prefill_attention_workspace_elems(H, T, D));
+        CUDA_CHECK(cudaMemcpy(dq.get(), qh.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk.get(), kh.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv.get(), vh.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+
+        cublasHandle_t cublas;
+        CUBLAS_CHECK(cublasCreate(&cublas));
+        CUBLAS_CHECK(cublasSetStream(cublas, stream_));
+        prefill_attention_gpu(dq.get(), dk.get(), dv.get(), dout.get(), dws.get(),
+                              H, H, T, D, scale, cublas, stream_, window);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        std::vector<__half> hout(n);
+        CUDA_CHECK(cudaMemcpy(hout.data(), dout.get(), n * sizeof(__half), cudaMemcpyDeviceToHost));
+        auto ref = prefill_attention_ref(qf, kf, vf, H, T, D, scale, window);
+        for (size_t i = 0; i < n; ++i) {
+            ASSERT_NEAR(to_float(hout[i]), ref[i], 3e-3f) << "window=" << window << " idx=" << i;
+        }
+        CUBLAS_CHECK(cublasDestroy(cublas));
+    }
+}
+
+// Decode attention splits the cached tokens over several warps; write the cache
+// through the scatter kernel with a shuffled block table and compare.
+TEST_F(KernelTest, PagedAttentionOverScatteredLongCache) {
+    constexpr int H = 4, KV = 2, D = 64, L = 2, LAYER = 1, BLOCKS = 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    std::vector<int32_t> table(BLOCKS);
+    for (int i = 0; i < BLOCKS; ++i) table[i] = (i * 5) % BLOCKS;
+    const size_t cache_n = static_cast<size_t>(BLOCKS) * L * KV * 16 * D;
+
+    for (int seq : {1, 7, 9, 200}) {
+        std::vector<__half> q(H * D), k(KV * seq * D), v(KV * seq * D);
+        for (size_t i = 0; i < q.size(); ++i) q[i] = to_half(std::sin(i * 0.31f));
+        for (size_t i = 0; i < k.size(); ++i) {
+            k[i] = to_half(std::cos(i * 0.07f) * 0.8f);
+            v[i] = to_half(std::sin(i * 0.05f) * 0.5f);
+        }
+        DeviceBuffer<__half> dq(q.size()), dk(k.size()), dv(v.size()), dout(H * D);
+        DeviceBuffer<__half> kc(cache_n), vc(cache_n);
+        DeviceBuffer<int32_t> dbt(BLOCKS), dlen(1);
+        CUDA_CHECK(cudaMemcpy(dq.get(), q.data(), q.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk.get(), k.data(), k.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv.get(), v.data(), v.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dbt.get(), table.data(), BLOCKS * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dlen.get(), &seq, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        write_paged_kv_cache(dk.get(), dv.get(), kc.get(), vc.get(), dbt.get(),
+                             LAYER, L, KV, D, 0, seq, stream_);
+        paged_attention_decode(dq.get(), kc.get(), vc.get(), dbt.get(), dlen.get(), dout.get(),
+                               1, H, D, BLOCKS, scale, LAYER, L, KV, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        std::vector<__half> out(H * D);
+        CUDA_CHECK(cudaMemcpy(out.data(), dout.get(), out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+
+        for (int h = 0; h < H; ++h) {
+            const int kh = h * KV / H;
+            std::vector<double> score(seq);
+            double mx = -1e300;
+            for (int t = 0; t < seq; ++t) {
+                double dot = 0;
+                for (int d = 0; d < D; ++d)
+                    dot += to_float(q[h * D + d]) * to_float(k[(kh * seq + t) * D + d]);
+                score[t] = dot * scale;
+                mx = std::max(mx, score[t]);
+            }
+            double sum = 0;
+            for (double& x : score) { x = std::exp(x - mx); sum += x; }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0;
+                for (int t = 0; t < seq; ++t) acc += score[t] * to_float(v[(kh * seq + t) * D + d]);
+                ASSERT_NEAR(to_float(out[h * D + d]), acc / sum, 3e-3) << "seq=" << seq;
+            }
+        }
+    }
 }
 
 // ── RMSNorm ─────────────────────────────────────────────────────────────────

@@ -127,9 +127,7 @@ DualAREngine::~DualAREngine() {
     sf(reinterpret_cast<void*&>(ws3_));
     sf(reinterpret_cast<void*&>(q_buf_)); sf(reinterpret_cast<void*&>(k_buf_));
     sf(reinterpret_cast<void*&>(v_buf_)); sf(reinterpret_cast<void*&>(attn_out_buf_));
-    sf(reinterpret_cast<void*&>(expanded_k_buf_));
     sf(reinterpret_cast<void*&>(attn_ws_));
-    sf(reinterpret_cast<void*&>(cb_idx_buf_));
     sf(reinterpret_cast<void*&>(d_scratch_int_));
     sf(cublas_ws_);
     for (void* p : gpu_weight_ptrs_) { if (p) cudaFree(p); }
@@ -203,6 +201,7 @@ void DualAREngine::init() {
     CUDA_CHECK(cudaMemset(fast_k_cache_, 0, fkv_sz));
     CUDA_CHECK(cudaMemset(fast_v_cache_, 0, fkv_sz));
 
+    CUDA_CHECK(cudaMalloc(&d_scratch_int_, sizeof(int32_t)));
     ensure_workspace_tokens(256);
 
     // cuBLAS workspace
@@ -313,6 +312,8 @@ void DualAREngine::ensure_workspace_tokens(int tokens) {
             p = nullptr;
         }
     };
+    // Until every allocation below succeeds there is no usable workspace.
+    workspace_tokens_ = 0;
     free_if_set(reinterpret_cast<void*&>(ws1_));
     free_if_set(reinterpret_cast<void*&>(ws2_));
     free_if_set(reinterpret_cast<void*&>(ws3_));
@@ -320,7 +321,6 @@ void DualAREngine::ensure_workspace_tokens(int tokens) {
     free_if_set(reinterpret_cast<void*&>(k_buf_));
     free_if_set(reinterpret_cast<void*&>(v_buf_));
     free_if_set(reinterpret_cast<void*&>(attn_out_buf_));
-    free_if_set(reinterpret_cast<void*&>(expanded_k_buf_));
     free_if_set(reinterpret_cast<void*&>(attn_ws_));
 
     CUDA_CHECK(cudaMalloc(&ws1_, (size_t)tokens * max_inner * sizeof(__half)));
@@ -330,11 +330,9 @@ void DualAREngine::ensure_workspace_tokens(int tokens) {
     CUDA_CHECK(cudaMalloc(&k_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&v_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&attn_out_buf_, (size_t)tokens * max_inner * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&expanded_k_buf_, (size_t)tokens * cfg_.n_head * cfg_.head_dim * sizeof(__half)));
-    int n_q = cfg_.n_head, D = cfg_.head_dim;
-    CUDA_CHECK(cudaMalloc(&attn_ws_, (n_q * tokens * tokens + 2ULL * n_q * tokens * D) * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_scratch_int_, sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&cb_idx_buf_, (size_t)cfg_.num_codebooks * tokens * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&attn_ws_,
+        kernels::prefill_attention_workspace_elems(cfg_.n_head, tokens, cfg_.head_dim)
+            * sizeof(__half)));
     workspace_tokens_ = tokens;
     spdlog::info("DualAREngine: workspace={}MB each (max_inner={}, tokens={})",
                  (size_t)tokens * max_inner * sizeof(__half) / (1024*1024),
@@ -347,17 +345,29 @@ void DualAREngine::ensure_workspace_tokens(int tokens) {
 void DualAREngine::quantized_gemm(int M_out, int N_out, int K,
                                    const TensorView& weight,
                                    const __half* X, __half* Y) {
+    quantized_gemm_rows(0, M_out, N_out, K, weight, X, Y);
+}
+
+void DualAREngine::quantized_gemm_rows(int row_begin, int n_rows, int N_out, int K,
+                                        const TensorView& weight,
+                                        const __half* X, __half* Y) {
+    const size_t weight_offset = static_cast<size_t>(row_begin) * K;
     auto qit = weight_quant_meta_.find(weight.data);
     if (qit != weight_quant_meta_.end() && qit->second.scale != nullptr) {
         // INT8 path: dequant + GEMM (with optional calibration smooth)
         const auto& meta = qit->second;
+        // Weight scales are per row ([M] or [M, groups]); activation scales
+        // and smoothing factors are per input column and need no offset.
+        const int group = (meta.group_size <= 0 || meta.group_size > K) ? K : meta.group_size;
+        const int groups = (K + group - 1) / group;
         kernels::int8_dequant_gemm_fp16(
-            static_cast<const int8_t*>(weight.data),
-            meta.scale, meta.group_size, meta.act_scale, meta.smooth_inv,
-            X, Y, M_out, N_out, K, cublas_, stream_);
+            static_cast<const int8_t*>(weight.data) + weight_offset,
+            meta.scale + static_cast<size_t>(row_begin) * groups,
+            meta.group_size, meta.act_scale, meta.smooth_inv,
+            X, Y, n_rows, N_out, K, int8_ws_, cublas_, stream_);
     } else {
         // FP16 path: standard cuBLAS GEMM
-        gemm_fp16(M_out, N_out, K, weight.as<__half>(), X, Y, cublas_);
+        gemm_fp16(n_rows, N_out, K, weight.as<__half>() + weight_offset, X, Y, cublas_);
     }
 }
 
@@ -381,84 +391,12 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
     // --- Embedding lookup (all GPU-side) ---
     // tokens points to row 0 of the prompt tensor. prompt_stride is 1 for
     // text-only prompts and num_codebooks+1 for reference prompts.
-    int stride = prompt_stride;
-
-    // Step 1: text embedding for row 0 (all positions) — on GPU
-    kernels::embedding_lookup(tokens, w_embedding_.as<__half>(), ws3_,
-                              n_tokens, dim, cfg_.vocab_size, stream_);
-
-    // Step 2: add codebook embeddings for rows 1..num_codebooks (GPU-side)
-    // Read prompt rows to host only for index construction (small: stride * T int32)
-    {
-        std::vector<int32_t> h_full(stride * T);
-        CUDA_CHECK(cudaMemcpy(h_full.data(), tokens,
-                              stride * T * sizeof(int32_t), cudaMemcpyDeviceToHost));
-
-        int cb_size = cfg_.codebook_size;
-        int sem_begin = cfg_.semantic_begin_id;
-        int sem_end   = cfg_.semantic_end_id;
-        bool any_vq = false;
-
-        bool has_vq_positions = false;
-        std::vector<uint8_t> h_vq_mask(T, 0);
-        for (int t = 0; t < T; t++) {
-            int32_t tok = h_full[t];
-            bool is_sem = (tok >= sem_begin && tok <= sem_end);
-            h_vq_mask[t] = is_sem ? 1 : 0;
-            has_vq_positions = has_vq_positions || is_sem;
-        }
-
-        for (int cb = 0; cb < cfg_.num_codebooks && stride > cb + 1; cb++) {
-            if (!has_vq_positions) continue;
-            any_vq = true;
-
-            // Build indices and per-position mask. Code 0 is a valid DAC code, so
-            // VQ positions must be detected from row 0 semantic tokens, not code != 0.
-            std::vector<int32_t> h_idx(T);
-            std::vector<__half> h_mask(T * dim);
-            for (int t = 0; t < T; t++) {
-                int32_t code = h_full[(1 + cb) * T + t];
-                int idx = code + cb * cb_size;
-                h_idx[t] = (idx >= 0 && idx < cfg_.num_codebooks * cb_size) ? idx : 0;
-                __half mv = __float2half(h_vq_mask[t] ? 1.0f : 0.0f);
-                for (int d = 0; d < dim; d++) h_mask[t * dim + d] = mv;
-            }
-            int32_t* d_idx = cb_idx_buf_ + cb * T;
-            __half* d_emb   = attn_out_buf_;
-            __half* d_mask  = expanded_k_buf_;
-            CUDA_CHECK(cudaMemcpyAsync(d_idx, h_idx.data(), T * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_mask, h_mask.data(), T * dim * sizeof(__half),
-                                        cudaMemcpyHostToDevice, stream_));
-            kernels::embedding_lookup(d_idx, w_codebook_embeddings_.as<__half>(),
-                                      d_emb, T, dim, cfg_.num_codebooks * cb_size, stream_);
-            kernels::mul_forward(d_emb, d_mask, T * dim, stream_);
-            kernels::residual_add(ws3_, d_emb, T * dim, stream_);
-        }
-
-        // Step 3: scale_codebook_embeddings for semantic-token positions
-        if (any_vq) {
-            std::vector<__half> h_scale(T * dim);
-            float sem_scale = 1.0f / std::sqrt(float(cfg_.num_codebooks + 1));
-            for (int t = 0; t < T; t++) {
-                int32_t tok = h_full[t];
-                bool is_sem = (tok >= sem_begin && tok <= sem_end);
-                __half s = __float2half(is_sem ? sem_scale : 1.0f);
-                for (int d = 0; d < dim; d++) h_scale[t * dim + d] = s;
-            }
-            __half* d_scale = expanded_k_buf_;
-            CUDA_CHECK(cudaMemcpyAsync(d_scale, h_scale.data(),
-                                        T * dim * sizeof(__half), cudaMemcpyHostToDevice, stream_));
-            kernels::mul_forward(ws3_, d_scale, T * dim, stream_);
-        }
-    }
+    kernels::prefill_embedding_lookup(
+        tokens, w_embedding_.as<__half>(), w_codebook_embeddings_.as<__half>(), ws3_,
+        n_tokens, prompt_stride, dim, cfg_.vocab_size, cfg_.num_codebooks,
+        cfg_.codebook_size, cfg_.semantic_begin_id, cfg_.semantic_end_id,
+        1.0f / std::sqrt(float(cfg_.num_codebooks + 1)), stream_);
     __half* curr = ws3_;
-
-    // Read block table from GPU for KV cache writes
-    std::vector<int32_t> h_bt(max_blocks_per_seq, -1);
-    if (block_table)
-        CUDA_CHECK(cudaMemcpy(h_bt.data(), block_table,
-                              max_blocks_per_seq * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
     // --- Layer loop ---
     for (int l = 0; l < cfg_.n_layer; l++) {
@@ -487,24 +425,10 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
         kernels::rope_qk(q_buf_, k_buf_, rope_freqs_, B, n_q, n_kv, T, D, 0, stream_);
 
         // Write K/V to paged cache
-        if (k_cache && v_cache) {
-            int bs = 16;
-            int n_blk = (T + bs - 1) / bs;
-            for (int blk = 0; blk < n_blk; blk++) {
-                int phys = h_bt[blk];
-                if (phys < 0) continue;
-                int st = blk * bs, en = std::min(st + bs, T);
-                int n_copy = en - st;
-                for (int h = 0; h < n_kv; h++) {
-                    size_t doff = ((((size_t)phys * cfg_.n_layer + l) * n_kv + h) * bs + 0) * D;
-                    size_t soff = ((size_t)h * T + st) * D;
-                    size_t bytes = n_copy * D * sizeof(__half);
-                    CUDA_CHECK(cudaMemcpyAsync(k_cache + doff, k_buf_ + soff, bytes,
-                                               cudaMemcpyDeviceToDevice, stream_));
-                    CUDA_CHECK(cudaMemcpyAsync(v_cache + doff, v_buf_ + soff, bytes,
-                                               cudaMemcpyDeviceToDevice, stream_));
-                }
-            }
+        if (k_cache && v_cache && block_table) {
+            kernels::write_paged_kv_cache(
+                k_buf_, v_buf_, k_cache, v_cache, block_table, l, cfg_.n_layer,
+                n_kv, D, 0, T, stream_);
         }
 
         // GPU prefill attention
@@ -577,7 +501,7 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
                                __half* k_cache, __half* v_cache,
                                const int32_t* block_table, const int32_t* seq_lens,
                                __half* output_embed, __half* fast_hidden,
-                               const int32_t* host_block_table,
+                               const int32_t* /*host_block_table*/,
                                int max_blocks_per_seq)
 {
     int dim = cfg_.dim, n_q = cfg_.n_head, n_kv = cfg_.n_local_heads, D = cfg_.head_dim;
@@ -588,19 +512,6 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
     CUDA_CHECK(cudaMemcpyAsync(ws3_, input_embed, B * dim * sizeof(__half),
                                cudaMemcpyDeviceToDevice, stream_));
     __half* curr = ws3_;
-
-    // The table is immutable for this request. Prefer the caller's host copy
-    // and avoid a device-to-host copy that would synchronize every AR step.
-    std::vector<int32_t> copied_block_table;
-    const int32_t* h_bt = host_block_table;
-    if (!h_bt && block_table) {
-        copied_block_table.assign(max_blocks_per_seq, -1);
-        CUDA_CHECK(cudaMemcpy(copied_block_table.data(), block_table,
-                              max_blocks_per_seq * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        h_bt = copied_block_table.data();
-    }
-
-    int bs = 16;  // block size
 
     // --- Layer loop ---
     for (int l = 0; l < cfg_.n_layer; l++) {
@@ -635,20 +546,10 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
         kernels::rope_qk(q_buf_, k_buf_, rope_freqs_, B, n_q, n_kv, 1, D, token_pos, stream_);
 
         // Write K/V to paged cache at position token_pos
-        if (k_cache && v_cache) {
-            int blk_idx = token_pos / bs;
-            int off_in_blk = token_pos % bs;
-            int phys = h_bt ? h_bt[blk_idx] : -1;
-            if (phys >= 0) {
-                for (int h = 0; h < n_kv; h++) {
-                    size_t doff = ((((size_t)phys * cfg_.n_layer + l) * n_kv + h) * bs + off_in_blk) * D;
-                    size_t soff = (size_t)h * D;
-                    CUDA_CHECK(cudaMemcpyAsync(k_cache + doff, k_buf_ + soff,
-                                               D * sizeof(__half), cudaMemcpyDeviceToDevice, stream_));
-                    CUDA_CHECK(cudaMemcpyAsync(v_cache + doff, v_buf_ + soff,
-                                               D * sizeof(__half), cudaMemcpyDeviceToDevice, stream_));
-                }
-            }
+        if (k_cache && v_cache && block_table) {
+            kernels::write_paged_kv_cache(
+                k_buf_, v_buf_, k_cache, v_cache, block_table, l, cfg_.n_layer,
+                n_kv, D, token_pos, 1, stream_);
         }
 
         // Paged attention (decode kernel)
@@ -695,19 +596,14 @@ void DualAREngine::get_logits(const __half* h, __half* logits, int B) {
 }
 
 void DualAREngine::get_compact_semantic_logits(const __half* h, __half* logits, int B) {
-    if (use_int8_)
-        throw std::runtime_error("Compact semantic logits require FP16 embedding weights");
     if (B != 1)
         throw std::runtime_error("Compact semantic logits currently require batch_size=1");
 
     const int semantic_size = cfg_.semantic_end_id - cfg_.semantic_begin_id + 1;
-    const __half* weights = w_embedding_.as<__half>();
-    gemm_fp16(semantic_size, B, cfg_.dim,
-              weights + static_cast<std::size_t>(cfg_.semantic_begin_id) * cfg_.dim,
-              h, logits, cublas_);
-    gemm_fp16(1, B, cfg_.dim,
-              weights + static_cast<std::size_t>(cfg_.im_end_token_id) * cfg_.dim,
-              h, logits + semantic_size, cublas_);
+    quantized_gemm_rows(cfg_.semantic_begin_id, semantic_size, B, cfg_.dim,
+                        w_embedding_, h, logits);
+    quantized_gemm_rows(cfg_.im_end_token_id, 1, B, cfg_.dim,
+                        w_embedding_, h, logits + semantic_size);
 }
 
 // ============================================================================

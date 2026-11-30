@@ -11,6 +11,7 @@
 // a FP32 accumulator before casting back to FP16 output.
 
 #include "kernels/kernels.h"
+#include "kernels/int8_workspace.h"
 #include "utils/cuda_utils.h"
 #include <spdlog/spdlog.h>
 #include <cuda_fp16.h>
@@ -27,21 +28,6 @@ namespace fish::kernels {
 namespace {
 
 constexpr int kThreads = 256;
-
-struct Workspace {
-    int8_t* x_q = nullptr;
-    float* x_scale = nullptr;
-    int32_t* partial = nullptr;
-    float* accum = nullptr;
-    cudaEvent_t event_start = nullptr;
-    cudaEvent_t event_stop = nullptr;
-    size_t x_q_bytes = 0;
-    size_t x_scale_bytes = 0;
-    size_t partial_bytes = 0;
-    size_t accum_bytes = 0;
-};
-
-thread_local Workspace g_ws;
 
 struct ProfileBucket {
     uint64_t calls = 0;
@@ -102,27 +88,21 @@ bool int8_weight_only_enabled() {
     return enabled;
 }
 
-void ensure_buffer(void** ptr, size_t* have, size_t need) {
-    if (*have >= need) return;
-    if (*ptr) CUDA_CHECK(cudaFree(*ptr));
-    CUDA_CHECK(cudaMalloc(ptr, need));
-    *have = need;
-}
-
-void ensure_profile_events(Workspace& ws) {
+void ensure_profile_events(Int8Workspace& ws) {
     if (ws.event_start) return;
     CUDA_CHECK(cudaEventCreate(&ws.event_start));
     CUDA_CHECK(cudaEventCreate(&ws.event_stop));
 }
 
-float measure_stream_op(cudaStream_t stream, const std::function<void()>& op) {
-    ensure_profile_events(g_ws);
-    CUDA_CHECK(cudaEventRecord(g_ws.event_start, stream));
+float measure_stream_op(Int8Workspace& ws, cudaStream_t stream,
+                        const std::function<void()>& op) {
+    ensure_profile_events(ws);
+    CUDA_CHECK(cudaEventRecord(ws.event_start, stream));
     op();
-    CUDA_CHECK(cudaEventRecord(g_ws.event_stop, stream));
-    CUDA_CHECK(cudaEventSynchronize(g_ws.event_stop));
+    CUDA_CHECK(cudaEventRecord(ws.event_stop, stream));
+    CUDA_CHECK(cudaEventSynchronize(ws.event_stop));
     float elapsed_ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, g_ws.event_start, g_ws.event_stop));
+    CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, ws.event_start, ws.event_stop));
     return elapsed_ms;
 }
 
@@ -443,6 +423,7 @@ void int8_dequant_gemm_fp16(
     const __half* X,
     __half* Y,
     int M, int N, int K,
+    Int8Workspace& ws,
     cublasHandle_t cublas,
     cudaStream_t stream)
 {
@@ -463,31 +444,28 @@ void int8_dequant_gemm_fp16(
     double accum_ms = 0.0;
     double cast_ms = 0.0;
 
-    size_t x_q_bytes = static_cast<size_t>(N) * K * sizeof(int8_t);
-    size_t x_scale_bytes = static_cast<size_t>(N) * groups * sizeof(float);
-    size_t partial_bytes = static_cast<size_t>(M) * N * sizeof(int32_t);
     size_t accum_bytes = static_cast<size_t>(M) * N * sizeof(float);
 
-    ensure_buffer(reinterpret_cast<void**>(&g_ws.x_q), &g_ws.x_q_bytes, x_q_bytes);
-    ensure_buffer(reinterpret_cast<void**>(&g_ws.x_scale), &g_ws.x_scale_bytes, x_scale_bytes);
-    ensure_buffer(reinterpret_cast<void**>(&g_ws.partial), &g_ws.partial_bytes, partial_bytes);
-    ensure_buffer(reinterpret_cast<void**>(&g_ws.accum), &g_ws.accum_bytes, accum_bytes);
+    int8_t* x_q = ws.x_q.reserve(static_cast<size_t>(N) * K);
+    float* x_scale = ws.x_scale.reserve(static_cast<size_t>(N) * groups);
+    int32_t* partial = ws.partial.reserve(static_cast<size_t>(M) * N);
+    float* accum = ws.accum.reserve(static_cast<size_t>(M) * N);
 
     dim3 quant_grid(N, groups);
     auto launch_quant = [&] {
         quantize_activation_groups_kernel<<<quant_grid, kThreads, 0, stream>>>(
-            X, act_scale, smooth_inv, g_ws.x_q, g_ws.x_scale, N, K, group_size, groups);
+            X, act_scale, smooth_inv, x_q, x_scale, N, K, group_size, groups);
     };
-    if (profile) quant_ms = measure_stream_op(stream, launch_quant);
+    if (profile) quant_ms = measure_stream_op(ws, stream, launch_quant);
     else launch_quant();
 
     auto launch_memset = [&] {
-        CUDA_CHECK(cudaMemsetAsync(g_ws.accum, 0, accum_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(accum, 0, accum_bytes, stream));
     };
     if (N <= 4) {
         memset_ms = 0.0;
     } else if (profile) {
-        memset_ms = measure_stream_op(stream, launch_memset);
+        memset_ms = measure_stream_op(ws, stream, launch_memset);
     } else {
         launch_memset();
     }
@@ -500,9 +478,9 @@ void int8_dequant_gemm_fp16(
     if (N == 1) {
         auto launch_native_matvec = [&] {
             int8_matvec_dequant_kernel<<<M, kThreads, 0, stream>>>(
-                W, scale, g_ws.x_scale, g_ws.x_q, Y, M, K, groups, group_size);
+                W, scale, x_scale, x_q, Y, M, K, groups, group_size);
         };
-        if (profile) gemm_ms = measure_stream_op(stream, launch_native_matvec);
+        if (profile) gemm_ms = measure_stream_op(ws, stream, launch_native_matvec);
         else launch_native_matvec();
 
         if (profile) {
@@ -516,9 +494,9 @@ void int8_dequant_gemm_fp16(
         auto launch_smallbatch = [&] {
             dim3 grid(M, N);
             int8_smallbatch_dequant_kernel<<<grid, kThreads, 0, stream>>>(
-                W, scale, g_ws.x_scale, g_ws.x_q, Y, M, N, K, groups, group_size);
+                W, scale, x_scale, x_q, Y, M, N, K, groups, group_size);
         };
-        if (profile) gemm_ms = measure_stream_op(stream, launch_smallbatch);
+        if (profile) gemm_ms = measure_stream_op(ws, stream, launch_smallbatch);
         else launch_smallbatch();
 
         if (profile) {
@@ -532,7 +510,7 @@ void int8_dequant_gemm_fp16(
         int start = g * group_size;
         int width = min(group_size, K - start);
         const int8_t* W_g = W + start;
-        const int8_t* X_g = g_ws.x_q + start;
+        const int8_t* X_g = x_q + start;
 
         auto launch_gemm = [&] {
             CUBLAS_CHECK(cublasGemmEx(
@@ -543,26 +521,26 @@ void int8_dequant_gemm_fp16(
                 W_g, CUDA_R_8I, K,
                 X_g, CUDA_R_8I, K,
                 &beta,
-                g_ws.partial, CUDA_R_32I, M,
+                partial, CUDA_R_32I, M,
                 CUBLAS_COMPUTE_32I,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         };
-        if (profile) gemm_ms += measure_stream_op(stream, launch_gemm);
+        if (profile) gemm_ms += measure_stream_op(ws, stream, launch_gemm);
         else launch_gemm();
 
         auto launch_accum = [&] {
             accumulate_group_kernel<<<blocks, kThreads, 0, stream>>>(
-                g_ws.partial, scale, g_ws.x_scale, g_ws.accum, M, N, groups, g);
+                partial, scale, x_scale, accum, M, N, groups, g);
         };
-        if (profile) accum_ms += measure_stream_op(stream, launch_accum);
+        if (profile) accum_ms += measure_stream_op(ws, stream, launch_accum);
         else launch_accum();
     }
 
     auto launch_cast = [&] {
         float_to_half_kernel<<<blocks, kThreads, 0, stream>>>(
-            g_ws.accum, Y, total);
+            accum, Y, total);
     };
-    if (profile) cast_ms = measure_stream_op(stream, launch_cast);
+    if (profile) cast_ms = measure_stream_op(ws, stream, launch_cast);
     else launch_cast();
 
     if (profile) {

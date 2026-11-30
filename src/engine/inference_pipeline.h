@@ -4,6 +4,7 @@
 #include "engine/dac_engine.h"
 #include "engine/block_manager.h"
 #include "tokenizer/tokenizer.h"
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -53,7 +54,8 @@ struct StreamCallback {
     // Called once per AR decode step. current is 0-indexed step number.
     std::function<void(int current, int total)> on_progress;
     // Called while generation is still running for each stable incremental
-    // DAC window (currently about 0.74 seconds at 44.1 kHz).
+    // DAC window: 4 frames (about 0.19 s at 44.1 kHz) at first, growing to 24
+    // frames (about 1.1 s).
     std::function<void(const float* samples, int count)> on_audio_chunk;
     // Return true to stop generation early (for example after client disconnect).
     std::function<bool()> should_cancel;
@@ -101,8 +103,9 @@ public:
     // Non-copyable, movable
     InferencePipeline(const InferencePipeline&) = delete;
     InferencePipeline& operator=(const InferencePipeline&) = delete;
-    InferencePipeline(InferencePipeline&&) = default;
-    InferencePipeline& operator=(InferencePipeline&&) = default;
+
+    // False once a failure has left the CUDA context unusable.
+    bool healthy() const { return healthy_; }
 
     // Run TTS inference for a single text prompt (no reference audio)
     TTSOutput run(
@@ -112,7 +115,22 @@ public:
         float top_p = 0.9f,
         int top_k = 30,
         int seed = 42,
-        float repetition_penalty = 1.1f
+        float repetition_penalty = 1.1f,
+        int chunk_length = 0,
+        int history_frames = 96
+    );
+
+    // Run TTS inference with an in-memory prompt tensor
+    // [(num_codebooks+1) * prompt_len], row 0 = text tokens.
+    TTSOutput run_with_prompt(
+        const std::vector<int32_t>& prompt,
+        int num_codebooks,
+        int prompt_len,
+        int max_new_tokens = 512,
+        float temperature = 0.7f,
+        float top_p = 0.9f,
+        int top_k = 30,
+        int seed = 42
     );
 
     // Run TTS inference with a pre-built prompt file (supports reference audio).
@@ -136,7 +154,9 @@ public:
         int max_new_tokens,
         float temperature, float top_p, int top_k, int seed,
         float repetition_penalty,
-        StreamCallback callback
+        StreamCallback callback,
+        int chunk_length = 120,
+        int history_frames = 96
     );
 
     // Run TTS with reference audio for voice cloning.
@@ -186,11 +206,6 @@ private:
         int num_codebooks,
         int* prompt_len_out = nullptr
     );
-    std::vector<int32_t> build_ref_prompt(
-        const int32_t* codes, int num_codebooks, int code_len,
-        const std::string& ref_text, const std::string& target_text,
-        int* prompt_len_out = nullptr
-    );
     TTSOutput run_with_prompt_tensor(
         const std::vector<int32_t>& prompt,
         int num_codebooks,
@@ -208,6 +223,8 @@ private:
         const std::vector<int32_t>* dac_seed_codes = nullptr,
         int dac_seed_frames = 0
     );
+    void recover_after_failure() noexcept;
+    std::atomic<bool> healthy_{true};
     std::unique_ptr<DualAREngine> dual_ar_;
     std::unique_ptr<DACEngine> dac_;
     std::unique_ptr<BlockManager> block_mgr_;

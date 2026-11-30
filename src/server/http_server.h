@@ -2,13 +2,14 @@
 #pragma once
 #include "engine/inference_pipeline.h"
 #include "server/routes.h"
+#include "server/inference_gate.h"
 #include <nlohmann/json.hpp>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <functional>
 
-namespace httplib { class Request; class Server; }
+namespace httplib { struct Request; struct Response; class Server; }
 
 namespace fish {
 
@@ -36,6 +37,33 @@ struct CompatibleTTSRequest {
     std::vector<std::string> reference_texts;
 };
 
+// Request limits shared by every TTS endpoint.
+constexpr int kMaxNewTokens = 4096;
+constexpr int kMaxTopK = 1000;
+constexpr int kMaxChunkLength = 1000;
+constexpr int kMaxHistoryFrames = 4096;
+constexpr std::size_t kMaxReferences = 8;
+constexpr double kMaxReferenceSeconds = 30.0;        // each clip
+constexpr double kMaxTotalReferenceSeconds = 90.0;   // all clips of a request
+
+struct GenerationParams {
+    int max_new_tokens = 512;  // 0 selects kMaxNewTokens
+    float temperature = 0.7f;
+    float top_p = 0.9f;
+    int top_k = 50;
+    float repetition_penalty = 1.1f;
+    float speed = 1.0f;
+    int chunk_length = 0;
+    int history_frames = 96;
+};
+
+// Throws InvalidRequest for out-of-range values; normalizes max_new_tokens == 0.
+void validate_generation_params(GenerationParams* params);
+
+// Throws InvalidRequest unless id is a single safe directory name: ASCII
+// letters, digits, '-', '_', ' ' and non-ASCII (UTF-8) bytes.
+void validate_reference_id(const std::string& id);
+
 nlohmann::json parse_request_body(const httplib::Request& req, bool* msgpack);
 CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
                                           bool msgpack,
@@ -49,16 +77,24 @@ void validate_reference_duration(const routes::DecodedAudio& audio);
 class HttpServer {
 public:
     struct Config {
-        std::string host = "0.0.0.0";
+        std::string host = "127.0.0.1";
         int port = 8080;
-        int num_threads = 4;
+        // Admitted requests (running + queued + sending); more get 503.
+        int max_pending = 8;
+        int queue_timeout_seconds = 120;
+        // Threads beyond max_pending, kept free for health checks and errors.
+        int spare_threads = 4;
+        std::size_t max_body_bytes = 64 * 1024 * 1024;
+        std::string api_key;      // empty: no authentication
+        std::string cors_origin;  // empty: no CORS headers
     };
 
     HttpServer(const Config& cfg, InferencePipeline* pipeline);
     ~HttpServer();
 
-    // Start listening (blocking). Returns when the server shuts down.
-    void start();
+    // Start listening (blocking). Returns when the server shuts down. Returns
+    // false if it could not listen or stopped because the engine failed.
+    bool start();
 
     // Request shutdown from another thread.
     void stop();
@@ -67,7 +103,12 @@ private:
     Config cfg_;
     InferencePipeline* pipeline_;
     std::unique_ptr<httplib::Server> server_;
-    mutable std::mutex inference_mutex_;
+    InferenceGate gate_;
+
+    // Reserve the engine, or fill res with a 503 and return nullptr.
+    std::shared_ptr<InferenceGate::Ticket> admit(httplib::Response& res);
+    // Stop serving once the engine can no longer recover.
+    void stop_if_unhealthy();
 };
 
 }  // namespace fish

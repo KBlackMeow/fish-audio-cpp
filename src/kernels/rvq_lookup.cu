@@ -135,6 +135,8 @@ void f16_to_f32_cast(const __half* src, float* dst, int n, cudaStream_t stream) 
 // ---------------------------------------------------------------------------
 // rvq_encode_step — one codebook: latent → nearest-neighbour → update residual
 // ---------------------------------------------------------------------------
+constexpr int RVQ_THREADS = 256;  // power of two (tree reductions)
+constexpr int RVQ_MAX_D = 8;      // codebook dimension of the DAC
 __global__ static void rvq_encode_step_kernel(
     const float* __restrict__ residual_in,   // [B, L, T]
     const __half*  __restrict__ in_proj_w,   // [D, L]
@@ -148,32 +150,51 @@ __global__ static void rvq_encode_step_kernel(
 {
     int b = blockIdx.x;
     int t = blockIdx.y;
+    int tid = threadIdx.x;
     if (b >= B || t >= T) return;
 
+    __shared__ float s_partial[RVQ_THREADS * RVQ_MAX_D];
+    __shared__ float s_query[RVQ_MAX_D];
+    __shared__ float s_dist[RVQ_THREADS];
+    __shared__ int   s_code[RVQ_THREADS];
+
     // 1. Project through in_proj: query[d] = Σ_l residual[b,l,t] * in_proj[d,l]
-    // in_proj is [D, L]; residual for this (b,t) is [L] with stride T
-    float query[8];  // D ≤ 8 for DAC
+    // in_proj is [D, L]; residual for this (b,t) is [L] with stride T.
+    // Threads split the L dimension.
     const float* res_bt = residual_in + (static_cast<size_t>(b) * L) * T + t;
-    for (int d = 0; d < D; ++d) {
-        float acc = 0.f;
-        const __half* ip = in_proj_w + static_cast<size_t>(d) * L;
-        for (int l = 0; l < L; ++l)
-            acc += res_bt[static_cast<size_t>(l) * T] * __half2float(ip[l]);
-        query[d] = acc + (in_proj_b ? __half2float(in_proj_b[d]) : 0.f);
+    float acc[RVQ_MAX_D] = {0.f};
+    for (int l = tid; l < L; l += blockDim.x) {
+        const float r = res_bt[static_cast<size_t>(l) * T];
+        for (int d = 0; d < D; ++d)
+            acc[d] += r * __half2float(in_proj_w[static_cast<size_t>(d) * L + l]);
+    }
+    for (int d = 0; d < D; ++d) s_partial[tid * RVQ_MAX_D + d] = acc[d];
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            for (int d = 0; d < D; ++d)
+                s_partial[tid * RVQ_MAX_D + d] += s_partial[(tid + s) * RVQ_MAX_D + d];
+        }
+        __syncthreads();
     }
 
     // 2. L2-normalize query (matching Python F.normalize)
-    float q_norm = 0.f;
-    for (int d = 0; d < D; ++d) q_norm += query[d] * query[d];
-    q_norm = sqrtf(fmaxf(q_norm, 1e-12f));
-    float q_norm_inv = 1.f / q_norm;
-    float query_normed[8];
-    for (int d = 0; d < D; ++d) query_normed[d] = query[d] * q_norm_inv;
+    if (tid == 0) {
+        float q_norm = 0.f;
+        for (int d = 0; d < D; ++d) {
+            s_query[d] = s_partial[d] + (in_proj_b ? __half2float(in_proj_b[d]) : 0.f);
+            q_norm += s_query[d] * s_query[d];
+        }
+        const float q_norm_inv = 1.f / sqrtf(fmaxf(q_norm, 1e-12f));
+        for (int d = 0; d < D; ++d) s_query[d] *= q_norm_inv;
+    }
+    __syncthreads();
 
-    // 3. Find nearest codebook entry (cosine similarity via normalized L2 dist)
+    // 3. Find nearest codebook entry (cosine similarity via normalized L2 dist).
+    // Threads split the codebook; ties go to the lowest index.
     float best_dist = 1e30f;
     int   best_c    = 0;
-    for (int c = 0; c < cb_size; ++c) {
+    for (int c = tid; c < cb_size; c += blockDim.x) {
         const __half* cb_vec = codebook + static_cast<size_t>(c) * D;
         // Normalize codebook entry
         float c_norm = 0.f;
@@ -182,18 +203,33 @@ __global__ static void rvq_encode_step_kernel(
         // Compute L2 distance between normalized vectors
         float dist = 0.f;
         for (int d = 0; d < D; ++d) {
-            float diff = query_normed[d] - __half2float(cb_vec[d]) * c_norm_inv;
+            float diff = s_query[d] - __half2float(cb_vec[d]) * c_norm_inv;
             dist += diff * diff;
         }
         if (dist < best_dist) { best_dist = dist; best_c = c; }
     }
-    codes_out[b * T + t] = best_c;
+    s_dist[tid] = best_dist;
+    s_code[tid] = best_c;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float other = s_dist[tid + s];
+            if (other < s_dist[tid] ||
+                (other == s_dist[tid] && s_code[tid + s] < s_code[tid])) {
+                s_dist[tid] = other;
+                s_code[tid] = s_code[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    const int code = s_code[0];
+    if (tid == 0) codes_out[b * T + t] = code;
 
-    // 3. Subtract contribution from residual
-    // residual_out[b,:,t] = residual_in[b,:,t] - (out_proj @ codebook[best_c] + out_proj_b)
-    const __half* cb_vec = codebook + static_cast<size_t>(best_c) * D;
+    // 4. Subtract contribution from residual
+    // residual_out[b,:,t] = residual_in[b,:,t] - (out_proj @ codebook[code] + out_proj_b)
+    const __half* cb_vec = codebook + static_cast<size_t>(code) * D;
     float* r_out = residual_out + (static_cast<size_t>(b) * L) * T + t;
-    for (int l = 0; l < L; ++l) {
+    for (int l = tid; l < L; l += blockDim.x) {
         float dot = 0.f;
         const __half* op = out_proj_w + static_cast<size_t>(l) * D;
         for (int d = 0; d < D; ++d)
@@ -215,8 +251,10 @@ void rvq_encode_step(
     int B, int T, int cb_size, int D, int L,
     cudaStream_t stream)
 {
+    if (D > RVQ_MAX_D)
+        throw std::runtime_error("rvq_encode_step: codebook dimension exceeds 8");
     dim3 grid(B, T);
-    rvq_encode_step_kernel<<<grid, 1, 0, stream>>>(
+    rvq_encode_step_kernel<<<grid, RVQ_THREADS, 0, stream>>>(
         residual_in, in_proj_w, in_proj_b, codebook, out_proj_w, out_proj_b,
         codes_out, residual_out, B, T, cb_size, D, L);
     CUDA_CHECK(cudaGetLastError());

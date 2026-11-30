@@ -10,6 +10,10 @@ namespace fish::kernels {
 
 namespace {
 
+// Sampling selects the top k by repeated scans, so an unbounded k would hold
+// the GPU for O(vocab * k^2) work.
+constexpr int kMaxTopK = 1000;
+
 __device__ int top_k_top_p_sample_sorted(
     float* sorted_logits,
     int* sorted_indices,
@@ -384,11 +388,11 @@ void sample_top_k_top_p_range(
 ) {
     if (vocab_size <= 0) return;
     const int threads = 256;
-    const int actual_k = min(max(top_k, 1), vocab_size);
+    const int actual_k = min(min(max(top_k, 1), vocab_size), kMaxTopK);
     const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
     sampling_range_kernel<<<batch_size, threads, shmem, stream>>>(
         logits, out_tokens, total_vocab_size, id_start, vocab_size,
-        temperature, top_p, top_k, seed);
+        temperature, top_p, actual_k, seed);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -409,11 +413,11 @@ void sample_top_k_top_p_semantic_eos(
     const int sz = semantic_size + 1;
     if (sz <= 0) return;
     const int threads = 256;
-    const int actual_k = min(max(top_k, 1), sz);
+    const int actual_k = min(min(max(top_k, 1), sz), kMaxTopK);
     const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
     sampling_semantic_eos_kernel<<<batch_size, threads, shmem, stream>>>(
         logits, out_tokens, total_vocab_size, semantic_start, semantic_size, eos_id,
-        temperature, top_p, top_k, seed, false);
+        temperature, top_p, actual_k, seed, false);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -433,11 +437,11 @@ void sample_top_k_top_p_semantic_eos_compact(
     const int sz = semantic_size + 1;
     if (sz <= 0) return;
     const int threads = 256;
-    const int actual_k = min(max(top_k, 1), sz);
+    const int actual_k = min(min(max(top_k, 1), sz), kMaxTopK);
     const int shmem = (actual_k + threads) * (sizeof(float) + sizeof(int));
     sampling_semantic_eos_kernel<<<batch_size, threads, shmem, stream>>>(
         logits, out_tokens, sz, semantic_start, semantic_size, eos_id,
-        temperature, top_p, top_k, seed, true);
+        temperature, top_p, actual_k, seed, true);
     CUDA_CHECK(cudaGetLastError());
 }
 

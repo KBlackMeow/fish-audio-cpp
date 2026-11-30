@@ -26,7 +26,9 @@ ModelLoader::ModelLoader(ModelLoader&& other) noexcept
     , mapped_size_(other.mapped_size_)
     , headers_(std::move(other.headers_))
     , data_section_offset_(other.data_section_offset_)
+    , pinned_(other.pinned_)
 {
+    other.pinned_ = false;
     other.fd_ = -1;
     other.mapped_data_ = nullptr;
     other.mapped_size_ = 0;
@@ -40,6 +42,8 @@ ModelLoader& ModelLoader::operator=(ModelLoader&& other) noexcept {
         mapped_size_ = other.mapped_size_;
         headers_ = std::move(other.headers_);
         data_section_offset_ = other.data_section_offset_;
+        pinned_ = other.pinned_;
+        other.pinned_ = false;
         other.fd_ = -1;
         other.mapped_data_ = nullptr;
         other.mapped_size_ = 0;
@@ -101,14 +105,23 @@ bool ModelLoader::load(const std::string& bin_path) {
     mapped_data_ = mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (mapped_data_ == MAP_FAILED) {
         spdlog::error("Failed to mmap model file");
+        mapped_data_ = nullptr;
         close(fd_);
         fd_ = -1;
         return false;
     }
 #endif
 
-    // Parse header
+    // Parse header. Every offset and size is checked against the file, so a
+    // truncated or damaged model is reported instead of read out of bounds.
     const uint8_t* ptr = static_cast<const uint8_t*>(mapped_data_);
+    constexpr size_t kPreambleBytes = 3 * sizeof(uint32_t);
+    auto reject = [&](const std::string& reason) {
+        spdlog::error("Invalid model file {}: {}", bin_path, reason);
+        unload();
+        return false;
+    };
+    if (mapped_size_ < kPreambleBytes) return reject("file is too small");
 
     uint32_t magic;
     std::memcpy(&magic, ptr, 4);
@@ -122,24 +135,40 @@ bool ModelLoader::load(const std::string& bin_path) {
     uint32_t version;
     std::memcpy(&version, ptr, 4);
     ptr += 4;
-    if (version != FORMAT_VERSION) {
-        spdlog::error("Unsupported version: {}", version);
-        unload();
-        return false;
-    }
+    if (version != FORMAT_VERSION) return reject("unsupported version " + std::to_string(version));
 
     uint32_t num_tensors;
     std::memcpy(&num_tensors, ptr, 4);
     ptr += 4;
+    if (num_tensors > (mapped_size_ - kPreambleBytes) / sizeof(TensorHeader))
+        return reject("tensor table is truncated");
 
     spdlog::info("Loading {} tensors from {}", num_tensors, bin_path);
 
+    const size_t data_begin = kPreambleBytes + num_tensors * sizeof(TensorHeader);
     for (uint32_t i = 0; i < num_tensors; i++) {
         TensorHeader hdr;
         std::memcpy(&hdr, ptr, sizeof(TensorHeader));
         ptr += sizeof(TensorHeader);
 
-        std::string name(hdr.name);
+        if (std::memchr(hdr.name, '\0', sizeof(hdr.name)) == nullptr)
+            return reject("unterminated tensor name");
+        const std::string name(hdr.name);
+        if (hdr.dtype_val > static_cast<uint32_t>(DType::INT8))
+            return reject("unknown dtype in " + name);
+        if (hdr.ndim > 8) return reject("too many dimensions in " + name);
+
+        uint64_t bytes = static_cast<uint64_t>(dtype_size(static_cast<DType>(hdr.dtype_val)));
+        for (uint32_t d = 0; d < hdr.ndim; ++d) {
+            if (hdr.shape[d] <= 0 ||
+                static_cast<uint64_t>(hdr.shape[d]) > mapped_size_ / bytes)
+                return reject("bad shape in " + name);
+            bytes *= static_cast<uint64_t>(hdr.shape[d]);
+        }
+        if (bytes != hdr.data_size) return reject("size does not match shape in " + name);
+        if (hdr.data_offset < data_begin || hdr.data_offset > mapped_size_ ||
+            hdr.data_size > mapped_size_ - hdr.data_offset)
+            return reject("data outside the file for " + name);
         headers_[name] = hdr;
 
         spdlog::debug("  [{}] {} shape[{}] dtype={} size={}",
@@ -182,13 +211,17 @@ bool ModelLoader::pin_memory() {
                       cudaGetErrorString(err), mapped_size_ / (1024*1024));
         return false;
     }
+    pinned_ = true;
     spdlog::info("Pinned {} MB for GPU access", mapped_size_ / (1024*1024));
     return true;
 }
 
 void ModelLoader::unload() {
     if (mapped_data_) {
-        cudaHostUnregister(mapped_data_);
+        // Unregistering memory that was never pinned would leave a pending
+        // CUDA error for an unrelated call to report.
+        if (pinned_) cudaHostUnregister(mapped_data_);
+        pinned_ = false;
 #ifdef _WIN32
         UnmapViewOfFile(mapped_data_);
 #else
@@ -196,6 +229,9 @@ void ModelLoader::unload() {
 #endif
         mapped_data_ = nullptr;
     }
+#ifndef _WIN32
+    if (fd_ >= 0) close(fd_);
+#endif
     fd_ = -1;
     headers_.clear();
     mapped_size_ = 0;

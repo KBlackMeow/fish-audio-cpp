@@ -3,9 +3,12 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace fish::kernels {
+
+struct Int8Workspace;
 
 // RMSNorm: out = x / sqrt(mean(x^2) + eps) * weight
 void rms_norm(
@@ -270,8 +273,46 @@ void int8_dequant_gemm_fp16(
     const __half* X,
     __half* Y,
     int M, int N, int K,
+    Int8Workspace& workspace,
     cublasHandle_t cublas,
     cudaStream_t stream = 0);
+
+// Input embedding for a prompt tensor [rows, T] (row 0 = text tokens, rows
+// 1.. = codebooks). Positions whose row-0 token is semantic also add their
+// codebook embeddings and are multiplied by semantic_scale.
+void prefill_embedding_lookup(
+    const int32_t* prompt,             // [rows, T]
+    const __half* text_table,          // [vocab_size, dim]
+    const __half* codebook_table,      // [num_codebooks * codebook_size, dim]
+    __half* output,                    // [T, dim]
+    int T,
+    int rows,
+    int dim,
+    int vocab_size,
+    int num_codebooks,
+    int codebook_size,
+    int semantic_begin_id,
+    int semantic_end_id,
+    float semantic_scale,
+    cudaStream_t stream = 0
+);
+
+// Scatter head-major K/V for n_tokens consecutive positions into the paged
+// cache. Positions with no physical block (-1) are skipped.
+void write_paged_kv_cache(
+    const __half* k,                   // [n_kv_heads, n_tokens, D]
+    const __half* v,                   // [n_kv_heads, n_tokens, D]
+    __half* k_cache,                   // [MAX_BLOCKS, N_LAYERS, n_kv_heads, 16, D]
+    __half* v_cache,
+    const int32_t* block_table,        // [MAX_BLOCKS_PER_SEQ]
+    int layer_idx,
+    int n_cache_layers,
+    int n_kv_heads,
+    int head_dim,
+    int token_start,                   // sequence position of the first token
+    int n_tokens,
+    cudaStream_t stream = 0
+);
 
 // GPU embedding lookup: indices → embeddings
 void embedding_lookup(
@@ -341,7 +382,13 @@ void dim_scale_residual_from_f32(__half* x, const float* y, const __half* gamma,
 //   q:         [n_q, T, D] head-major
 //   k, v:      [n_kv, T, D] head-major
 //   out:       [n_q, T, D] head-major
-//   workspace: scratch buffer, size >= (n_q*T*T + 2*n_q*T*D)*sizeof(half)
+//   workspace: scratch buffer of prefill_attention_workspace_elems() halves.
+//              Query rows are processed in blocks, so it grows linearly with T.
+constexpr int kPrefillQueryBlock = 256;
+inline size_t prefill_attention_workspace_elems(int n_q, int T, int D) {
+    const size_t rows = T < kPrefillQueryBlock ? T : kPrefillQueryBlock;
+    return static_cast<size_t>(n_q) * rows * T + 2 * static_cast<size_t>(n_q) * T * D;
+}
 void prefill_attention_gpu(
     const __half* q, const __half* k, const __half* v,
     __half* out, __half* workspace,

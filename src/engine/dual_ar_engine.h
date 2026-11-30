@@ -2,6 +2,7 @@
 #pragma once
 #include "model/dual_ar_config.h"
 #include "model/loader.h"
+#include "kernels/int8_workspace.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -36,8 +37,6 @@ public:
 
     DualAREngine(const DualAREngine&) = delete;
     DualAREngine& operator=(const DualAREngine&) = delete;
-    DualAREngine(DualAREngine&&) = default;
-    DualAREngine& operator=(DualAREngine&&) = default;
 
     void init();
     const DualARConfig& config() const { return cfg_; }
@@ -58,7 +57,7 @@ public:
                      int max_blocks_per_seq);
 
     void get_logits(const __half* hidden_state, __half* logits, int batch_size);
-    bool supports_compact_semantic_logits() const { return !use_int8_; }
+    // [semantic logits, EOS logit] — only those rows of the output projection.
     void get_compact_semantic_logits(const __half* hidden_state,
                                      __half* logits, int batch_size);
     // Embedding lookup for a token (uses GPU-side embedding table)
@@ -108,10 +107,15 @@ private:
     // INT8 quantization support
     bool use_int8_ = false;
     std::unordered_map<void*, QuantMeta> weight_quant_meta_;
+    kernels::Int8Workspace int8_ws_;
     // Dispatch GEMM: FP16 cuBLAS or INT8 dequant+GEMM based on weight type
     void quantized_gemm(int M_out, int N_out, int K,
                         const TensorView& weight,
                         const __half* X, __half* Y);
+    // Same, using only weight rows [row_begin, row_begin + n_rows).
+    void quantized_gemm_rows(int row_begin, int n_rows, int N_out, int K,
+                             const TensorView& weight,
+                             const __half* X, __half* Y);
 
     DualARConfig cfg_;
     ModelLoader loader_;
@@ -141,9 +145,7 @@ private:
     __half* ws1_ = nullptr, *ws2_ = nullptr, *ws3_ = nullptr;
     __half* q_buf_ = nullptr, *k_buf_ = nullptr, *v_buf_ = nullptr;
     __half* attn_out_buf_ = nullptr;
-    __half* expanded_k_buf_ = nullptr;  // for GQA K/V expansion
     __half* attn_ws_ = nullptr;         // prefill attention workspace
-    int32_t* cb_idx_buf_ = nullptr;     // codebook index scratch
     int32_t* d_scratch_int_ = nullptr;  // tiny scratch for single-int uploads
     int workspace_tokens_ = 0;
 
