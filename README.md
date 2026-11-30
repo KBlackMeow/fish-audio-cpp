@@ -184,6 +184,8 @@ cmake --build build --target fish-server -j$(nproc)
 # 可选：单元测试
 cmake --build build --target test_fish -j$(nproc)
 ./build/test_fish
+# 只跑不需要 GPU 的测试（输入校验、WAV 解析、采样、队列、模型文件检查）
+./build/test_fish --gtest_filter='Wav*:Resample*:Validation*:Sampler*:TextSplit*:InferenceGate*:StreamRelay*:ModelFile*:HttpServerCompat*:ModelLoader*'
 
 # 全模型测试矩阵（3 种精度 × 4 种场景）
 bash scripts/test_all.sh
@@ -359,8 +361,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86"
       --output-codes VQ codes 输出路径
       --decode-codes 解码 VQ codes 为 WAV
       --server       启动 HTTP 服务器模式
-      --host         服务器绑定地址（默认: 0.0.0.0）
+      --host         服务器绑定地址（默认: 127.0.0.1）
       --port         服务器端口（默认: 8080）
+      --api-key      要求 Authorization: Bearer <key>（也可用环境变量 FISH_API_KEY）
+      --cors-origin  允许该来源的浏览器跨域请求（默认: 不允许）
+      --max-pending  同时受理的请求数上限，超出返回 503（默认: 8）
       --dtype        精度：fp16, int8。默认自动检测
   -h, --help         打印帮助
 ```
@@ -373,11 +378,38 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86"
 ./build/fish-server \
   --model-dir models/s2-pro-fp16 \
   --server \
-  --host 0.0.0.0 \
   --port 8080
 ```
 
-服务启动后，GPU 模型常驻内存，可处理并发请求（通过 `inference_mutex_` 串行执行）。
+默认只监听 `127.0.0.1`。需要对网络开放时，请同时设置 API key：
+
+```bash
+FISH_API_KEY=<随机密钥> ./build/fish-server \
+  --model-dir models/s2-pro-fp16 --server --host 0.0.0.0 --port 8080
+# 请求时带上：-H "Authorization: Bearer <随机密钥>"
+```
+
+服务启动后，GPU 模型常驻内存。推理串行执行，最多受理 `--max-pending` 个请求
+（含排队和正在发送响应的请求），超出或排队超过 120 秒返回 `503`。请求体上限 64 MB。
+流式接口的推理与网络发送分离，慢客户端不会占住 GPU。
+
+如果 CUDA context 损坏且无法恢复，服务会停止并以非零状态退出，请用进程管理器拉起。
+
+### 请求参数限制
+
+超出范围返回 `400`。
+
+| 参数 | 范围 |
+|------|------|
+| `max_new_tokens` | 0–4096（0 表示 4096） |
+| `temperature`、`top_p` | 0.1–1.0 |
+| `top_k` | 0–1000 |
+| `repetition_penalty` | 0.9–2.0 |
+| `speed` | 0.5–2.0（流式接口只接受 1.0） |
+| `chunk_length` | 0–1000（上游兼容请求为 100–1000） |
+| `history_frames` | 0–4096 |
+| 参考音频 | 单段 ≤ 30 秒，最多 8 段，合计 ≤ 90 秒 |
+| `reference_id` | 字母、数字、`-`、`_`、空格和非 ASCII 字符 |
 
 ---
 
@@ -387,7 +419,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86"
 
 ```bash
 curl http://localhost:8080/health
-# → {"status":"ok"}
+# → {"status":"ok"}；引擎不可用时返回 503 {"status":"unhealthy"}
 ```
 
 ### 纯文本 TTS（非流式）
@@ -475,10 +507,14 @@ curl -X POST http://localhost:8080/v1/tts/with-ref/stream \
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `chunk_length` | `0` | `>0` 时按句子分割文本，逐句推理。推荐 ~120 |
+| `chunk_length` | `0` | `>0` 时按句子分割文本，逐句推理。推荐 ~120（`/v1/tts/stream` 默认且最小为分段 120） |
 | `history_frames` | `96` | 跨 chunk 携带的历史 VQ frames 数量 |
 | `ref_audio_format` | `auto` | `wav`、`pcm_f32`、`auto` |
-| `ref_sample_rate` | 模型采样率 | 参考音频的原始采样率 |
+| `ref_sample_rate` | 模型采样率 | `pcm_f32` 参考音频的原始采样率，服务端会重采样 |
+
+流式首个音频块为 4 帧（约 0.19 秒音频），之后逐步增大到 24 帧。每个解码窗口默认带
+32 帧左上下文，可用环境变量 `FISH_STREAM_LEFT_CONTEXT`（0–512）调整：越大越接近整段
+解码的结果，开销也越高。
 
 ### 服务器信息
 
@@ -552,7 +588,10 @@ max_blocks = (max_tokens + prompt_context_len + 15) / 16 + 16;
 fish-audio-cpp/
 ├── src/
 │   ├── main.cc                    # CLI + Server 入口
+│   ├── audio/                     # WAV 解析与重采样（CLI 与 HTTP 共用）
 │   ├── engine/
+│   │   ├── semantic_sampler.cc/.h # 带重复惩罚的语义采样
+│   │   ├── text_split.cc/.h       # 长文本分段
 │   │   ├── dual_ar_engine.cc/.h   # Qwen3 DualAR 推理（文本→VQ codes）
 │   │   ├── dac_engine.cc/.h       # DAC codec 推理（VQ codes→音频）
 │   │   ├── block_manager.cc/.h    # Paged KV Cache 管理
@@ -562,7 +601,7 @@ fish-audio-cpp/
 │   ├── model/                     # 模型加载/配置/张量定义
 │   ├── server/                    # HTTP 服务器 + 路由
 │   ├── tokenizer/                 # BPE Tokenizer（via sentencepiece）
-│   └── utils/                     # CUDA 工具宏
+│   └── utils/                     # CUDA 工具宏、显存 RAII
 ├── tools/
 │   ├── step1_convert_fp16.py      # PyTorch→FP16 .bin 转换
 │   ├── step2_export_w8a8.py       # FP16→INT8（AWQ+GPTQ）导出
@@ -575,7 +614,7 @@ fish-audio-cpp/
 │   ├── build_windows.ps1          # Windows 一键构建脚本
 │   ├── build.sh                   # Linux 构建脚本
 │   └── test_api.py                # Python SSE 流式客户端
-├── models/                        # 模型目录（符号链接布局）
+├── models/                        # 模型目录（仓库只跟踪配置 JSON）
 ├── checkpoints/                   # 原始模型文件（.bin, config, tokenizer）
 ├── example/                       # 示例参考音频
 └── tests/                         # 单元测试
