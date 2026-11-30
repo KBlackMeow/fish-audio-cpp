@@ -10,6 +10,7 @@
 #include "server/routes.h"
 #include "server/stream_relay.h"
 #include "utils/errors.h"
+#include "utils/lru_cache.h"
 #include <gtest/gtest.h>
 #include <cmath>
 #include <cstdio>
@@ -286,6 +287,45 @@ TEST(ModelFileTest, AcceptsValidAndRejectsDamagedHeaders) {
     EXPECT_FALSE(load_model_with([](TensorHeader& h) { h.data_size = 8; }));
     EXPECT_FALSE(load_model_with([](TensorHeader& h) { h.dtype_val = 99; }));
     EXPECT_FALSE(load_model_with([](TensorHeader& h) { std::memset(h.name, 'a', sizeof(h.name)); }));
+}
+
+TEST(LruCacheTest, EvictsTheLeastRecentlyUsedEntry) {
+    LruCache<int, std::string> cache(2);
+    cache.put(1, "one");
+    cache.put(2, "two");
+    ASSERT_NE(cache.get(1), nullptr);  // 2 is now the oldest
+    cache.put(3, "three");
+    EXPECT_EQ(cache.get(2), nullptr);
+    ASSERT_NE(cache.get(1), nullptr);
+    EXPECT_EQ(*cache.get(1), "one");
+    ASSERT_NE(cache.get(3), nullptr);
+    EXPECT_EQ(cache.size(), 2u);
+}
+
+TEST(LruCacheTest, KeepsTheTotalCostWithinTheBudget) {
+    LruCache<int, int> cache(100);
+    cache.put(1, 10, 40);
+    cache.put(2, 20, 40);
+    cache.put(3, 30, 50);  // 1 and then nothing else must go: 40 + 50 fits
+    EXPECT_EQ(cache.get(1), nullptr);
+    EXPECT_NE(cache.get(2), nullptr);
+    EXPECT_EQ(cache.total_cost(), 90u);
+    cache.put(2, 21, 70);  // replacing updates the cost and evicts 3
+    EXPECT_EQ(cache.get(3), nullptr);
+    ASSERT_NE(cache.get(2), nullptr);
+    EXPECT_EQ(*cache.get(2), 21);
+    EXPECT_EQ(cache.total_cost(), 70u);
+}
+
+TEST(LruCacheTest, DoesNotStoreEntriesLargerThanTheBudget) {
+    LruCache<int, std::unique_ptr<int>> cache(10);  // move-only values
+    cache.put(1, std::make_unique<int>(1), 5);
+    cache.put(2, std::make_unique<int>(2), 11);
+    EXPECT_EQ(cache.get(2), nullptr);
+    EXPECT_NE(cache.get(1), nullptr);
+    LruCache<int, int> disabled(0);
+    disabled.put(1, 1);
+    EXPECT_EQ(disabled.get(1), nullptr);
 }
 
 }  // namespace

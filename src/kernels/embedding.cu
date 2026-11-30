@@ -101,7 +101,7 @@ __global__ void prefill_embedding_kernel(
     const __half* __restrict__ codebook_table,
     __half* __restrict__ output,
     int total,
-    int T,
+    int row_length,
     int dim,
     int vocab_size,
     int active_codebooks,
@@ -125,7 +125,7 @@ __global__ void prefill_embedding_kernel(
     if (active_codebooks > 0 && token >= semantic_begin_id && token <= semantic_end_id) {
         const int limit = num_codebooks * codebook_size;
         for (int cb = 0; cb < active_codebooks; ++cb) {
-            int entry = prompt[static_cast<size_t>(cb + 1) * T + t] + cb * codebook_size;
+            int entry = prompt[static_cast<size_t>(cb + 1) * row_length + t] + cb * codebook_size;
             if (entry < 0 || entry >= limit) entry = 0;
             value = __float2half(__half2float(value) +
                 __half2float(codebook_table[static_cast<size_t>(entry) * dim + d]));
@@ -142,6 +142,7 @@ void prefill_embedding_lookup(
     const __half* codebook_table,
     __half* output,
     int T,
+    int row_length,
     int rows,
     int dim,
     int vocab_size,
@@ -157,7 +158,7 @@ void prefill_embedding_lookup(
     int total = T * dim;
     int blocks = (total + threads - 1) / threads;
     prefill_embedding_kernel<<<blocks, threads, 0, stream>>>(
-        prompt, text_table, codebook_table, output, total, T, dim, vocab_size,
+        prompt, text_table, codebook_table, output, total, row_length, dim, vocab_size,
         active, num_codebooks, codebook_size, semantic_begin_id, semantic_end_id,
         semantic_scale);
     CUDA_CHECK(cudaGetLastError());

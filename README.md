@@ -512,9 +512,12 @@ curl -X POST http://localhost:8080/v1/tts/with-ref/stream \
 | `ref_audio_format` | `auto` | `wav`、`pcm_f32`、`auto` |
 | `ref_sample_rate` | 模型采样率 | `pcm_f32` 参考音频的原始采样率，服务端会重采样 |
 
-流式首个音频块为 8 帧（约 0.37 秒音频），之后按 10、16、24 帧增大。每个解码窗口默认带
-128 帧左上下文，可用环境变量 `FISH_STREAM_LEFT_CONTEXT`（0–512）调整：越大越接近整段
-解码的结果，开销也越高。上下文过短（8 帧）时分块衔接处能听到爆音。
+流式首个音频块为 8 帧（约 0.37 秒音频），之后按 10、16、24 帧增大。解码器在分块之间保留
+卷积和注意力状态，每块只解码新帧，结果与同一段 codes 整段解码一致（FP16 舍入误差内）。
+
+带参考音频的请求会缓存参考部分的 KV（默认最多占用 512 MB 显存），同一参考音频的后续
+请求和分段只需处理新文本。可用环境变量 `FISH_PREFIX_CACHE_MB` 调整，`0` 为关闭。
+参考音频的编码结果也按最近使用缓存（最多 32 段）。
 
 ### 服务器信息
 
@@ -591,6 +594,7 @@ fish-audio-cpp/
 │   ├── audio/                     # WAV 解析与重采样（CLI 与 HTTP 共用）
 │   ├── engine/
 │   │   ├── stream_schedule.h      # 流式音频分块调度
+│   │   ├── prefix_cache.h         # 参考前缀 KV 缓存
 │   │   ├── text_split.cc/.h       # 长文本分段
 │   │   ├── dual_ar_engine.cc/.h   # Qwen3 DualAR 推理（文本→VQ codes）
 │   │   ├── dac_engine.cc/.h       # DAC codec 推理（VQ codes→音频）

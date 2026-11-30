@@ -1567,6 +1567,61 @@ TEST_F(KernelTest, PagedAttentionLongSequenceIsFast) {
     EXPECT_LT(us, 80.0f);
 }
 
+TEST_F(KernelTest, PagedPrefillAttentionSeesCacheAndEarlierQueries) {
+    constexpr int H = 6, KV = 2, D = 64, LAYERS = 3, LAYER = 2, BLOCKS = 6, M = 23;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const std::vector<int32_t> table = {4, 1, 5, 0, 3, 2};
+    std::mt19937 gen(11);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<__half> q(static_cast<size_t>(H) * M * D);
+    std::vector<__half> k(static_cast<size_t>(BLOCKS) * LAYERS * KV * 16 * D), v(k.size());
+    for (auto& x : q) x = to_half(dist(gen) * 1.5f);
+    for (auto& x : k) x = to_half(dist(gen) * 1.5f);
+    for (auto& x : v) x = to_half(dist(gen));
+    DeviceBuffer<__half> dq(q.size()), dk(k.size()), dv(v.size()), dout(q.size());
+    DeviceBuffer<int32_t> dt(BLOCKS);
+    CUDA_CHECK(cudaMemcpy(dq.get(), q.data(), q.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk.get(), k.data(), k.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dv.get(), v.data(), v.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dt.get(), table.data(), BLOCKS * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (const int start : {0, 16, 64}) {
+        paged_attention_prefill(dq.get(), dk.get(), dv.get(), dt.get(), dout.get(), H, M, D,
+                                start, scale, LAYER, LAYERS, KV, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        std::vector<__half> out(q.size());
+        CUDA_CHECK(cudaMemcpy(out.data(), dout.get(), out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        for (int h = 0; h < H; ++h) {
+            const int kh = h * KV / H;
+            for (int m = 0; m < M; ++m) {
+                const int len = start + m + 1;  // causal: cache plus queries up to this one
+                auto base = [&](int t) {
+                    return (((static_cast<size_t>(table[t / 16]) * LAYERS + LAYER) * KV + kh) * 16
+                            + t % 16) * D;
+                };
+                std::vector<double> score(len);
+                double mx = -1e300;
+                for (int t = 0; t < len; ++t) {
+                    double dot = 0;
+                    for (int d = 0; d < D; ++d)
+                        dot += static_cast<double>(to_float(q[(static_cast<size_t>(h) * M + m) * D + d]))
+                             * to_float(k[base(t) + d]);
+                    score[t] = dot * scale;
+                    mx = std::max(mx, score[t]);
+                }
+                double sum = 0;
+                for (double& x : score) { x = std::exp(x - mx); sum += x; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0;
+                    for (int t = 0; t < len; ++t) acc += score[t] * to_float(v[base(t) + d]);
+                    ASSERT_NEAR(to_float(out[(static_cast<size_t>(h) * M + m) * D + d]), acc / sum, 3e-3)
+                        << "start=" << start << " head=" << h << " query=" << m;
+                }
+            }
+        }
+    }
+}
+
 // ── Paged KV cache write ────────────────────────────────────────────────────
 TEST_F(KernelTest, PagedKvWritePlacesTokensInTheirBlocks) {
     constexpr int KV = 3, D = 8, LAYERS = 2, LAYER = 1, MAX_BLOCKS = 4, BS = 16;

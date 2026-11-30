@@ -3,12 +3,13 @@
 #include "engine/dual_ar_engine.h"
 #include "engine/dac_engine.h"
 #include "engine/block_manager.h"
+#include "engine/prefix_cache.h"
 #include "tokenizer/tokenizer.h"
+#include "utils/lru_cache.h"
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace fish {
@@ -35,6 +36,7 @@ struct TTSProfiling {
     int prompt_tokens = 0;
     int generated_frames = 0;
     int ref_code_frames = 0;
+    int prefix_cached_tokens = 0;  // prompt tokens taken from the prefix KV cache
     int streamed_dac_calls = 0;
     int streamed_audio_chunks = 0;
     bool ref_cache_hit = false;
@@ -201,10 +203,13 @@ private:
         int ref_num_samples,
         TTSProfiling* profiling
     );
+    // reference_len_out: length of the leading part that depends only on the
+    // reference (0 without one).
     std::vector<int32_t> build_chunk_prompt_tensor(
         const PromptChunkInput& input,
         int num_codebooks,
-        int* prompt_len_out = nullptr
+        int* prompt_len_out = nullptr,
+        int* reference_len_out = nullptr
     );
     TTSOutput run_with_prompt_tensor(
         const std::vector<int32_t>& prompt,
@@ -223,7 +228,9 @@ private:
         const std::vector<int32_t>* dac_seed_codes = nullptr,
         int dac_seed_frames = 0,
         // Send smaller first audio chunks (see engine/stream_schedule.h).
-        bool fast_audio_start = false
+        bool fast_audio_start = false,
+        // Leading prompt tokens whose KV entries are worth keeping.
+        int reusable_prefix_len = 0
     );
     void recover_after_failure() noexcept;
     std::atomic<bool> healthy_{true};
@@ -232,7 +239,11 @@ private:
     std::unique_ptr<BlockManager> block_mgr_;
     std::unique_ptr<Tokenizer> tokenizer_;
     std::mutex ref_code_cache_mutex_;
-    std::unordered_map<std::size_t, RefCodeCacheEntry> ref_code_cache_;
+    // Codes of recently used reference clips, about 100 KB per clip.
+    static constexpr std::size_t kMaxRefCodeCacheEntries = 32;
+    LruCache<std::size_t, RefCodeCacheEntry> ref_code_cache_{kMaxRefCodeCacheEntries};
+    // KV entries of reference prompts; created in the constructor.
+    std::unique_ptr<PrefixKvCache> prefix_cache_;
 };
 
 }  // namespace fish

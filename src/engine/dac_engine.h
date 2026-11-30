@@ -29,6 +29,27 @@ static constexpr int DAC_ACOUSTIC_CODEBOOK_SIZE = 1024;
 // (decoder workspace is about 2 MB per frame).
 static constexpr int DAC_MAX_DECODE_FRAMES = 1024;
 static constexpr int DAC_DECODE_CONTEXT_FRAMES = 256;
+// Attention window of the decoder's transformer (post_module), in frames.
+static constexpr int DAC_ATTENTION_WINDOW = 128;
+static constexpr int DAC_POST_LAYERS = 8;
+
+// What the causal decoder remembers between the pieces of one stream: the last
+// input frames of every temporal convolution and the K/V of the attention
+// window. A default-constructed state is the start of a stream. After a decode
+// failure the state is unusable.
+struct DacStreamState {
+    DacStreamState() = default;
+    DacStreamState(const DacStreamState&) = delete;
+    DacStreamState& operator=(const DacStreamState&) = delete;
+
+    // Convolution inputs [channels, history], keyed by weight name.
+    std::unordered_map<std::string, DeviceBuffer<__half>> history;
+    // Per transformer layer, before rotary embedding: [heads, window, head_dim],
+    // of which the first attention_frames columns are valid.
+    DeviceBuffer<__half> keys[DAC_POST_LAYERS];
+    DeviceBuffer<__half> values[DAC_POST_LAYERS];
+    int attention_frames = 0;
+};
 
 class DACEngine {
 public:
@@ -55,6 +76,12 @@ public:
     // must be present in the converted dac.bin weights.
     void decode(const int32_t* codes, int batch_size, int code_len,
                 float* audio, int* audio_len, int max_audio_cap);
+
+    // Decodes the next code_len frames of a stream: the output matches the
+    // corresponding part of a one-pass decode of the whole stream.
+    //   codes: [num_codebooks, code_len] on GPU
+    void decode_stream(DacStreamState& state, const int32_t* codes, int code_len,
+                       float* audio, int* audio_len, int max_audio_cap);
 
     // Encode audio waveform to VQ codes.
     void encode(const float* audio, int batch_size, int audio_len,
@@ -128,7 +155,12 @@ private:
     DeviceBuffer<float> ffn_f32_buf_;      // encoder pre_module FP32 FFN output
     DeviceBuffer<float> input_audio_buf_;  // padded encoder input
 
-    // Chunked decoding
+    // Attention inputs with the cached window in front (streaming)
+    DeviceBuffer<__half> stream_q_buf_;
+    DeviceBuffer<__half> stream_k_buf_;
+    DeviceBuffer<__half> stream_v_buf_;
+
+    // Decoding long inputs, and long stream pieces, in windows
     DeviceBuffer<int32_t> window_codes_buf_;
     DeviceBuffer<float> window_audio_buf_;
 
@@ -140,9 +172,11 @@ private:
     void load_decoder_weights();
     // Free everything sized by the longest input (called after encoding).
     void release_activation_buffers();
+    // stream: null for a self-contained decode.
     int decode_block(const int32_t* codes, int batch_size, int code_len,
-                     float* audio, int max_audio_cap);
-    int decode_waveform_native(int batch_size, int code_len, float* audio, int max_audio_cap);
+                     float* audio, int max_audio_cap, DacStreamState* stream = nullptr);
+    int decode_waveform_native(int batch_size, int code_len, float* audio, int max_audio_cap,
+                               DacStreamState* stream);
     int encode_waveform_native(const float* audio, int batch_size, int audio_len,
                                float* latent_out);
 };

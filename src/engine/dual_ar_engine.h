@@ -42,12 +42,16 @@ public:
     const DualARConfig& config() const { return cfg_; }
     cudaStream_t stream() const { return stream_; }
 
+    // Processes positions [start_pos, start_pos + prompt_len) of a sequence;
+    // earlier positions must already be in the KV cache. `tokens` points at the
+    // first of them in row 0, and the prompt rows are row_length apart (0 means
+    // prompt_len). The outputs belong to the last position.
     void prefill(const int32_t* tokens, int batch_size, int prompt_len,
                  int prompt_stride,
                  __half* k_cache, __half* v_cache,
                  const int32_t* block_table, const int32_t* seq_lens,
                  __half* last_hidden_state, __half* hidden_states_for_fast,
-                 int max_blocks_per_seq);
+                 int max_blocks_per_seq, int start_pos = 0, int row_length = 0);
 
     void decode_step(const __half* input_embed, int batch_size, int seq_len,
                      __half* k_cache, __half* v_cache,

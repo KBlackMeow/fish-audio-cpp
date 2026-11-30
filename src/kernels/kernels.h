@@ -71,6 +71,25 @@ void paged_attention_decode(
     cudaStream_t stream = 0
 );
 
+// Attention for n_queries consecutive positions starting at start_pos whose K/V
+// (and those of all earlier positions) are already in the paged cache.
+void paged_attention_prefill(
+    const __half* q,               // [n_heads, n_queries, D] head-major
+    const __half* k_cache,         // [MAX_BLOCKS, N_LAYERS, n_kv, 16, D]
+    const __half* v_cache,
+    const int32_t* block_table,    // [max_blocks_per_seq]
+    __half* output,                // [n_heads, n_queries, D]
+    int n_heads,
+    int n_queries,
+    int head_dim,
+    int start_pos,
+    float sm_scale,
+    int layer_idx,
+    int n_cache_layers,
+    int n_kv_heads,
+    cudaStream_t stream = 0
+);
+
 // Writes one sequence's K/V into the paged cache at positions
 // [start_pos, start_pos + T). Tokens in unmapped blocks (-1) are skipped.
 void paged_kv_write(
@@ -356,6 +375,7 @@ void prefill_embedding_lookup(
     const __half* codebook_table,      // [num_codebooks * codebook_size, dim]
     __half* output,                    // [T, dim]
     int T,
+    int row_length,                    // distance between the prompt rows
     int rows,
     int dim,
     int vocab_size,

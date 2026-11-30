@@ -10,52 +10,31 @@ constexpr int BLOCK_SIZE = 16;   // tokens per physical block
 constexpr int WARP_SIZE = 32;
 constexpr int MAX_DIM = 128;     // max head_dim supported
 
-// One block per (batch, Q head). The sequence is split across the block's warps
+// One block per query row. The sequence is split across the block's warps
 // (warp w takes tokens w, w + DECODE_WARPS, ...). Each warp runs an online
 // softmax over its own tokens, then the partial results are merged.
 constexpr int DECODE_WARPS = 16;
 constexpr int DECODE_TOKENS_PER_ROUND = 4;  // overlaps the K/V load latency
 constexpr int DIMS_PER_LANE = MAX_DIM / WARP_SIZE;
 
-__global__ void paged_attention_decode_kernel(
-    const __half* __restrict__ q,
+// Attention of one query row over positions [0, seq_len) of the paged cache,
+// computed by a whole block. `block_table` maps that sequence's logical blocks.
+__device__ void paged_attend(
+    const __half* __restrict__ q,        // [D]
+    __half* __restrict__ output,         // [D]
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
     const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ seq_lens,
-    __half* __restrict__ output,
-    int max_blocks_per_seq,
-    int n_heads,           // number of Q heads
-    int head_dim,
-    float sm_scale,
-    int layer_idx,
-    int n_cache_layers,    // stride for layer dimension in K/V cache
-    int n_kv_heads         // number of KV heads (≤ n_heads for GQA)
-) {
+    int seq_len, int D, int kv_head, float sm_scale,
+    int layer_idx, int n_cache_layers, int n_kv_heads)
+{
     __shared__ float warp_max[DECODE_WARPS];
     __shared__ float warp_sum[DECODE_WARPS];
     __shared__ float warp_acc[DECODE_WARPS][MAX_DIM];
 
-    const int batch_idx = blockIdx.x;
-    const int head_idx = blockIdx.y;  // Q head index (0..n_heads-1)
     const int tid = threadIdx.x;
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
-
-    const int D = head_dim;
-    const int kv_head = (head_idx * n_kv_heads) / n_heads;  // GQA mapping
-
-    // Guard against unsupported head_dim
-    if (D > MAX_DIM) return;
-
-    const int seq_len = seq_lens[batch_idx];
-    const size_t out_base = static_cast<size_t>(batch_idx * n_heads + head_idx) * D;
-
-    // Guard against empty sequence (would produce NaN from 1.0/0.0)
-    if (seq_len <= 0) {
-        if (tid < D) output[out_base + tid] = __float2half(0.0f);
-        return;
-    }
 
     // Lane `lane` owns dimensions lane, lane + 32, ... (at most DIMS_PER_LANE)
     float q_val[DIMS_PER_LANE];
@@ -63,7 +42,7 @@ __global__ void paged_attention_decode_kernel(
     #pragma unroll
     for (int i = 0; i < DIMS_PER_LANE; ++i) {
         const int d = lane + i * WARP_SIZE;
-        q_val[i] = d < D ? __half2float(q[out_base + d]) : 0.0f;
+        q_val[i] = d < D ? __half2float(q[d]) : 0.0f;
         acc[i] = 0.0f;
     }
     float local_max = -1e30f;
@@ -79,7 +58,7 @@ __global__ void paged_attention_decode_kernel(
         for (int r = 0; r < DECODE_TOKENS_PER_ROUND; ++r) {
             const int t = first + r * DECODE_WARPS;
             if (t >= seq_len) continue;
-            const int phys = block_table[batch_idx * max_blocks_per_seq + t / BLOCK_SIZE];
+            const int phys = block_table[t / BLOCK_SIZE];
             row[r] = (((static_cast<size_t>(phys) * n_cache_layers + layer_idx) * n_kv_heads
                        + kv_head) * BLOCK_SIZE + t % BLOCK_SIZE) * D;
             #pragma unroll
@@ -144,8 +123,81 @@ __global__ void paged_attention_decode_kernel(
             total += warp_sum[w] * expf(warp_max[w] - block_max);
             value += warp_acc[w][tid];
         }
-        output[out_base + tid] = __float2half(value / total);
+        output[tid] = __float2half(value / total);
     }
+}
+
+__global__ void paged_attention_decode_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_lens,
+    __half* __restrict__ output,
+    int max_blocks_per_seq,
+    int n_heads,           // number of Q heads
+    int head_dim,
+    float sm_scale,
+    int layer_idx,
+    int n_cache_layers,    // stride for layer dimension in K/V cache
+    int n_kv_heads         // number of KV heads (<= n_heads for GQA)
+) {
+    const int batch_idx = blockIdx.x;
+    const int head_idx = blockIdx.y;  // Q head index (0..n_heads-1)
+    const int D = head_dim;
+    const int kv_head = (head_idx * n_kv_heads) / n_heads;  // GQA mapping
+
+    // Guard against unsupported head_dim
+    if (D > MAX_DIM) return;
+
+    const int seq_len = seq_lens[batch_idx];
+    const size_t row = static_cast<size_t>(batch_idx * n_heads + head_idx) * D;
+
+    // Guard against empty sequence (would produce NaN from 1.0/0.0)
+    if (seq_len <= 0) {
+        if (threadIdx.x < D) output[row + threadIdx.x] = __float2half(0.0f);
+        return;
+    }
+    paged_attend(q + row, output + row, k_cache, v_cache,
+                 block_table + batch_idx * max_blocks_per_seq, seq_len, D, kv_head,
+                 sm_scale, layer_idx, n_cache_layers, n_kv_heads);
+}
+
+// Prefill of positions that follow an already cached prefix: query m sees the
+// positions [0, start_pos + m].
+__global__ void paged_attention_prefill_kernel(
+    const __half* __restrict__ q,        // [n_heads, M, D]
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const int32_t* __restrict__ block_table,
+    __half* __restrict__ output,         // [n_heads, M, D]
+    int n_heads, int M, int D, int start_pos, float sm_scale,
+    int layer_idx, int n_cache_layers, int n_kv_heads)
+{
+    const int m = blockIdx.x;
+    const int head_idx = blockIdx.y;
+    const size_t row = (static_cast<size_t>(head_idx) * M + m) * D;
+    paged_attend(q + row, output + row, k_cache, v_cache, block_table, start_pos + m + 1, D,
+                 (head_idx * n_kv_heads) / n_heads, sm_scale, layer_idx, n_cache_layers,
+                 n_kv_heads);
+}
+
+void paged_attention_prefill(
+    const __half* q, const __half* k_cache, const __half* v_cache,
+    const int32_t* block_table, __half* output, int n_heads, int n_queries, int head_dim,
+    int start_pos, float sm_scale, int layer_idx, int n_cache_layers, int n_kv_heads,
+    cudaStream_t stream)
+{
+    if (head_dim > MAX_DIM) {
+        throw std::runtime_error("head_dim " + std::to_string(head_dim)
+                                 + " exceeds MAX_DIM " + std::to_string(MAX_DIM));
+    }
+    if (n_queries <= 0) return;
+    dim3 grid(n_queries, n_heads);
+    paged_attention_prefill_kernel<<<grid, DECODE_WARPS * WARP_SIZE, 0, stream>>>(
+        q, k_cache, v_cache, block_table, output, n_heads, n_queries, head_dim, start_pos,
+        sm_scale, layer_idx, n_cache_layers, n_kv_heads);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void paged_attention_decode(

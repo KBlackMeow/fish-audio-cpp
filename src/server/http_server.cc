@@ -46,6 +46,7 @@ nlohmann::json profiling_json(const TTSProfiling& p) {
         {"streamed_audio_chunks", p.streamed_audio_chunks},
         {"cancelled", p.cancelled},
         {"ref_cache_hit", p.ref_cache_hit},
+        {"prefix_cached_tokens", p.prefix_cached_tokens},
     };
 }
 

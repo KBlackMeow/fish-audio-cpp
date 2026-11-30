@@ -380,8 +380,10 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
                            __half* k_cache, __half* v_cache,
                            const int32_t* block_table, const int32_t* /*seq_lens*/,
                            __half* last_hidden_state, __half* hidden_states_for_fast,
-                           int max_blocks_per_seq)
+                           int max_blocks_per_seq, int start_pos, int row_length)
 {
+    if (start_pos > 0 && (B != 1 || !k_cache || !v_cache || !block_table))
+        throw std::runtime_error("DualAREngine::prefill: continuing a sequence needs its KV cache");
     ensure_workspace_tokens(B * T);
 
     int dim = cfg_.dim, n_tokens = B * T;
@@ -393,7 +395,8 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
     // text-only prompts and num_codebooks+1 for reference prompts.
     kernels::prefill_embedding_lookup(
         tokens, w_embedding_.as<__half>(), w_codebook_embeddings_.as<__half>(), ws3_,
-        n_tokens, prompt_stride, dim, cfg_.vocab_size, cfg_.num_codebooks,
+        n_tokens, row_length > 0 ? row_length : T, prompt_stride, dim,
+        cfg_.vocab_size, cfg_.num_codebooks,
         cfg_.codebook_size, cfg_.semantic_begin_id, cfg_.semantic_end_id,
         1.0f / std::sqrt(float(cfg_.num_codebooks + 1)), stream_);
     __half* curr = ws3_;
@@ -422,16 +425,22 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
         }
 
         // RoPE on Q and K (head-major layout)
-        kernels::rope_qk(q_buf_, k_buf_, rope_freqs_, B, n_q, n_kv, T, D, 0, stream_);
+        kernels::rope_qk(q_buf_, k_buf_, rope_freqs_, B, n_q, n_kv, T, D, start_pos, stream_);
 
         // Write K/V to paged cache
         if (k_cache && v_cache && block_table) {
             kernels::paged_kv_write(k_buf_, v_buf_, k_cache, v_cache, block_table,
-                                    max_blocks_per_seq, 0, T, n_kv, D, l, cfg_.n_layer, stream_);
+                                    max_blocks_per_seq, start_pos, T, n_kv, D, l, cfg_.n_layer, stream_);
         }
 
         // GPU prefill attention
-        if (B != 1) {
+        if (start_pos > 0) {
+            // The earlier positions live in the paged cache only.
+            kernels::paged_attention_prefill(
+                q_buf_, k_cache, v_cache, block_table, ws2_, n_q, T, D, start_pos,
+                sm_scale, l, cfg_.n_layer, n_kv, stream_);
+            kernels::merge_heads(ws2_, attn_out_buf_, T, n_q, D, stream_);
+        } else if (B != 1) {
             int per_batch_q = n_q * T * D, per_batch_kv = n_kv * T * D, per_batch_out = n_q * T * D;
             for (int b = 0; b < B; b++) {
                 kernels::prefill_attention_gpu(

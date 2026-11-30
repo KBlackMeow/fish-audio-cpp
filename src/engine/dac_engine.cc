@@ -621,7 +621,8 @@ void DACEngine::init() {
     spdlog::info("DACEngine::init: GPU RVQ ready, {} codebooks uploaded", DAC_TOTAL_CODEBOOKS);
 }
 
-int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio, int max_audio_cap) {
+int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio, int max_audio_cap,
+                                      DacStreamState* state) {
     if (!cudnn_)
         throw std::runtime_error("DACEngine::decode: cuDNN handle is null");
 
@@ -659,9 +660,37 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         CUDNN_CHECK(cudnnDestroyTensorDescriptor(b_desc));
     };
 
+    // src [B, C, L] with `frames` earlier columns in front: the stream's last
+    // inputs under this name, or zeros without a stream (and at its start).
+    auto with_history = [&](const std::string& key, const __half* src,
+                            int B, int C, int L, int frames) -> __half* {
+        const size_t width = static_cast<size_t>(frames) + L;
+        __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(B) * C * width);
+        if (!state || frames == 0) {
+            kernels::left_pad_time_fp16(src, padded, B, C, L, frames, 0, stream_);
+            return padded;
+        }
+        DeviceBuffer<__half>& kept = state->history[key];
+        const size_t kept_elems = static_cast<size_t>(C) * frames;
+        if (kept.capacity() == 0) {
+            __half* zeros = kept.reserve(kept_elems);
+            CUDA_CHECK(cudaMemsetAsync(zeros, 0, kept_elems * sizeof(__half), stream_));
+        }
+        constexpr size_t h = sizeof(__half);
+        CUDA_CHECK(cudaMemcpy2DAsync(padded, width * h, kept.get(), frames * h, frames * h, C,
+                                     cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpy2DAsync(padded + frames, width * h, src, L * h, L * h, C,
+                                     cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpy2DAsync(kept.get(), frames * h, padded + L, width * h, frames * h, C,
+                                     cudaMemcpyDeviceToDevice, stream_));
+        return padded;
+    };
+
     auto conv1d = [&](const std::string& key, const __half* src, __half* dst,
                       int B, int Cin, int L, int dilation, int groups = 1,
                       int stride = 1) -> int {
+        if (state && stride != 1)
+            throw std::runtime_error("DACEngine: cannot stream a strided convolution");
         const auto& cw = conv_weights_.at(key);
         int Cout = cw.c0;
         int k_eff = (cw.k - 1) * dilation + 1;
@@ -672,15 +701,13 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
 
         // Depthwise conv: use custom kernel
         if (groups > 1 && groups == Cin && groups == Cout && dilation == 1 && stride == 1) {
-            __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(B) * Cin * paddedL);
-            kernels::left_pad_time_fp16(src, padded, B, Cin, L, pad_left, pad_right, stream_);
+            __half* padded = with_history(key, src, B, Cin, L, pad_left);
             kernels::depthwise_conv1d_fp16(padded, cw.weight, cw.bias, dst,
                                            B, Cin, L, cw.k, paddedL, stream_);
             return L;
         }
 
-        __half* padded = conv_pad_buf_.reserve(static_cast<size_t>(B) * Cin * paddedL);
-        kernels::left_pad_time_fp16(src, padded, B, Cin, L, pad_left, pad_right, stream_);
+        __half* padded = with_history(key, src, B, Cin, L, pad_left);
 
         ConvDescriptors d;
         d.create();
@@ -767,21 +794,63 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         __half* merged = buf_d;
         __half* out = buf_a;
 
+        const int cached = state ? state->attention_frames : 0;
+        const int total = cached + T;
         __half* attn_ws = attn_ws_buf_.reserve(
-            kernels::prefill_attention_workspace_elems(H, T, HD));
+            kernels::prefill_attention_workspace_elems(H, total, HD));
+        constexpr size_t row = HD * sizeof(__half);  // one frame of one head
+        // Copies `count` frames of every head between [H, frames, HD] tensors.
+        auto copy_frames = [&](__half* dst, int dst_frames, const __half* src, int src_frames,
+                               int count) {
+            if (count <= 0) return;
+            CUDA_CHECK(cudaMemcpy2DAsync(dst, dst_frames * row, src, src_frames * row,
+                                         count * row, H, cudaMemcpyDeviceToDevice, stream_));
+        };
 
-        for (int l = 0; l < 8; ++l) {
+        for (int l = 0; l < DAC_POST_LAYERS; ++l) {
             std::string p = "quantizer.post_module.layers." + std::to_string(l);
             kernels::rms_norm(x, vector_weights_.at(p + ".attention_norm.weight"),
                               norm, T, D, 1e-5f, stream_);
             dense_nobias(p + ".attention.wqkv.weight", norm, qkv, T, D);
             kernels::qkv_split_heads(qkv, q, k, v, T, H, HD, stream_);
-            kernels::rope_qk_cis(q, k, vector_weights_.at("quantizer.post_module.freqs_cis"),
-                                 H, T, HD, stream_);
-            kernels::prefill_attention_gpu(q, k, v, attn_heads, attn_ws,
-                                           H, H, T, HD, 1.0f / std::sqrt(static_cast<float>(HD)),
-                                           cublas_, stream_, 128 /*window_size*/);
-            kernels::merge_heads(attn_heads, merged, T, H, HD, stream_);
+            __half* aq = q;
+            __half* ak = k;
+            __half* av = v;
+            if (state) {
+                const size_t elems = static_cast<size_t>(H) * total * HD;
+                aq = stream_q_buf_.reserve(elems);
+                ak = stream_k_buf_.reserve(elems);
+                av = stream_v_buf_.reserve(elems);
+                // The cached frames' queries are never used; zero them anyway.
+                CUDA_CHECK(cudaMemsetAsync(aq, 0, elems * sizeof(__half), stream_));
+                __half* kept_k = state->keys[l].reserve(
+                    static_cast<size_t>(H) * DAC_ATTENTION_WINDOW * HD);
+                __half* kept_v = state->values[l].reserve(
+                    static_cast<size_t>(H) * DAC_ATTENTION_WINDOW * HD);
+                copy_frames(ak, total, kept_k, DAC_ATTENTION_WINDOW, cached);
+                copy_frames(av, total, kept_v, DAC_ATTENTION_WINDOW, cached);
+                copy_frames(aq + static_cast<size_t>(cached) * HD, total, q, T, T);
+                copy_frames(ak + static_cast<size_t>(cached) * HD, total, k, T, T);
+                copy_frames(av + static_cast<size_t>(cached) * HD, total, v, T, T);
+                // Keys are kept unrotated: positions restart in every piece.
+                const int keep = std::min(total, DAC_ATTENTION_WINDOW - 1);
+                copy_frames(kept_k, DAC_ATTENTION_WINDOW,
+                            ak + static_cast<size_t>(total - keep) * HD, total, keep);
+                copy_frames(kept_v, DAC_ATTENTION_WINDOW,
+                            av + static_cast<size_t>(total - keep) * HD, total, keep);
+            }
+            kernels::rope_qk_cis(aq, ak, vector_weights_.at("quantizer.post_module.freqs_cis"),
+                                 H, total, HD, stream_);
+            kernels::prefill_attention_gpu(aq, ak, av, attn_heads, attn_ws,
+                                           H, H, total, HD, 1.0f / std::sqrt(static_cast<float>(HD)),
+                                           cublas_, stream_, DAC_ATTENTION_WINDOW);
+            const __half* new_heads = attn_heads;
+            if (cached > 0) {
+                // Only the new frames' results continue; q's buffer is free now.
+                copy_frames(q, T, attn_heads + static_cast<size_t>(cached) * HD, total, T);
+                new_heads = q;
+            }
+            kernels::merge_heads(new_heads, merged, T, H, HD, stream_);
             dense_nobias(p + ".attention.wo.weight", merged, out, T, D);
             kernels::dim_scale_residual(x, out,
                                         vector_weights_.at(p + ".attention_layer_scale.gamma"),
@@ -799,6 +868,8 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
                                         T, D, stream_);
         }
 
+        if (state) state->attention_frames = std::min(total, DAC_ATTENTION_WINDOW - 1);
+
         kernels::rms_norm(x, vector_weights_.at("quantizer.post_module.norm.weight"),
                           norm, T, D, 1e-5f, stream_);
         kernels::transpose_fp16(norm, cf, T, D, D, T, stream_);
@@ -808,14 +879,17 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
                            int B, int Cin, int L, int stride) -> int {
         const auto& cw = conv_weights_.at(key);
         int Cout = cw.c1;
-        int fullL = (L - 1) * stride + cw.k;
+        const int replay = state ? (cw.k - 1) / stride : 0;
+        const __half* input = replay > 0 ? with_history(key, src, B, Cin, L, replay) : src;
+        const int inL = replay + L;
+        int fullL = (inL - 1) * stride + cw.k;
         int outL = L * stride;
         __half* out_full = conv_full_buf_.reserve(static_cast<size_t>(B) * Cout * fullL);
 
         ConvDescriptors d;
         d.create();
         CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.x, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, Cin, 1, L));
+                                               CUDNN_DATA_HALF, B, Cin, 1, inL));
         CUDNN_CHECK(cudnnSetFilter4dDescriptor(d.w, CUDNN_DATA_HALF,
                                                CUDNN_TENSOR_NCHW, Cin, Cout, 1, cw.k));
         CUDNN_CHECK(cudnnSetConvolution2dDescriptor(d.conv, 0, 0, 1, stride, 1, 1,
@@ -830,11 +904,11 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
         float alpha = 1.0f, beta = 0.0f;
         CUDNN_CHECK(cudnnConvolutionBackwardData(
-            cudnn_, &alpha, d.w, cw.weight, d.x, src, d.conv,
+            cudnn_, &alpha, d.w, cw.weight, d.x, input, d.conv,
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, ws, ws_size,
             &beta, d.y, out_full));
         add_bias(cw, out_full, B, Cout, fullL);
-        kernels::crop_time_fp16(out_full, dst, B, Cout, fullL, outL, 0, stream_);
+        kernels::crop_time_fp16(out_full, dst, B, Cout, fullL, outL, replay * stride, stream_);
         return outL;
     };
 
@@ -1300,7 +1374,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
 }
 
 int DACEngine::decode_block(const int32_t* codes, int batch_size, int code_len,
-                            float* audio, int max_audio_cap) {
+                            float* audio, int max_audio_cap, DacStreamState* stream) {
     // ── Phase 1: GPU RVQ lookup (when codebook weights are loaded) ──────
     bool have_gpu_rvq = !gpu_codebooks_.empty() && gpu_codebooks_[0] != nullptr;
     if (have_gpu_rvq) {
@@ -1325,7 +1399,36 @@ int DACEngine::decode_block(const int32_t* codes, int batch_size, int code_len,
         }
     }
 
-    return decode_waveform_native(batch_size, code_len, audio, max_audio_cap);
+    return decode_waveform_native(batch_size, code_len, audio, max_audio_cap, stream);
+}
+
+void DACEngine::decode_stream(DacStreamState& state, const int32_t* codes, int code_len,
+                              float* audio, int* audio_len, int max_audio_cap) {
+    if (code_len <= 0)
+        throw std::runtime_error("DACEngine::decode_stream: empty input");
+    const long long samples_per_frame = static_cast<long long>(cfg_.hop_length()) * 4;
+    if (samples_per_frame * code_len > max_audio_cap)
+        throw std::runtime_error("DACEngine::decode_stream: output audio buffer is too small");
+
+    // The attention window plus a piece must fit the one-pass limit.
+    constexpr int kMaxPiece = DAC_MAX_DECODE_FRAMES - DAC_ATTENTION_WINDOW;
+    for (int done = 0; done < code_len;) {
+        const int frames = std::min(kMaxPiece, code_len - done);
+        const int32_t* piece = codes;
+        if (frames != code_len) {
+            int32_t* window = window_codes_buf_.reserve(
+                static_cast<size_t>(DAC_TOTAL_CODEBOOKS) * frames);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                window, frames * sizeof(int32_t), codes + done, code_len * sizeof(int32_t),
+                frames * sizeof(int32_t), DAC_TOTAL_CODEBOOKS,
+                cudaMemcpyDeviceToDevice, stream_));
+            piece = window;
+        }
+        decode_block(piece, 1, frames, audio + samples_per_frame * done,
+                     static_cast<int>(samples_per_frame * frames), &state);
+        done += frames;
+    }
+    *audio_len = static_cast<int>(samples_per_frame * code_len);
 }
 
 void DACEngine::decode(const int32_t* codes, int batch_size, int code_len,

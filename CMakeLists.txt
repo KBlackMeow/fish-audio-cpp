@@ -206,7 +206,9 @@ add_executable(test_fish
   tests/test_kernels.cu
   tests/test_block_manager.cc
   tests/test_dual_ar_engine.cc
+  tests/test_prefix_prefill.cc
   tests/test_dac_engine.cc
+  tests/test_dac_stream.cc
   tests/test_scheduler.cc
   tests/test_integration.cc
   tests/test_model_loader.cc
