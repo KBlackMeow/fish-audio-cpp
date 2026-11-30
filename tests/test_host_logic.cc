@@ -3,7 +3,6 @@
 // None of these touch the GPU:
 //   ./test_fish --gtest_filter='Wav*:Resample*:Validation*:Sampler*:TextSplit*:InferenceGate*:StreamRelay*:ModelFile*:HttpServerCompat*'
 #include "audio/wav.h"
-#include "engine/semantic_sampler.h"
 #include "engine/text_split.h"
 #include "model/loader.h"
 #include "server/http_server.h"
@@ -148,24 +147,6 @@ TEST(ValidationTest, TooManyReferencesAreRejected) {
             std::vector<std::uint8_t>(16, 0))}, {"text", "t"}});
     EXPECT_THROW(detail::parse_compatible_tts(
         nlohmann::json{{"text", "hi"}, {"references", refs}}, true, 44100), InvalidRequest);
-}
-
-TEST(SamplerTest, TopOneIsArgmaxAndEosMapsToEosId) {
-    std::vector<float> logits = {0.0f, 5.0f, 1.0f, -1.0f};  // 3 semantic + EOS
-    EXPECT_EQ(sample_semantic_with_penalty(logits, {}, 100, 3, 7, 0.7f, 0.9f, 1, 1, 1.0f, true), 101);
-    logits[3] = 9.0f;
-    EXPECT_EQ(sample_semantic_with_penalty(logits, {}, 100, 3, 7, 0.7f, 0.9f, 1, 1, 1.0f, true), 7);
-}
-
-TEST(SamplerTest, RepetitionPenaltyChangesWinner) {
-    const std::vector<float> logits = {2.0f, 1.9f, -5.0f};
-    EXPECT_EQ(sample_semantic_with_penalty(logits, {100}, 100, 2, 7, 0.7f, 0.9f, 1, 1, 1.5f, true), 101);
-}
-
-TEST(SamplerTest, NonFiniteLogitsAreReported) {
-    const std::vector<float> logits = {std::numeric_limits<float>::quiet_NaN(), 0.0f};
-    EXPECT_THROW(sample_semantic_with_penalty(logits, {}, 100, 1, 7, 0.7f, 0.9f, 5, 1, 1.1f, true),
-                 std::runtime_error);
 }
 
 TEST(TextSplitTest, ShortTextIsUnchanged) {

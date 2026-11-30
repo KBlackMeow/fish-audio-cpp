@@ -383,13 +383,16 @@ void stream_sse(httplib::Response& res,
                             ev["total"] = total;
                             emit(routes::sse_event("progress", ev));
                         };
-                        cb.on_audio_chunk = [&emit, sample_rate, chunk_idx = 0](
+                        // Local copy: MSVC 14.44 deduces `int&` for the const
+                        // outer capture if only the nested lambda uses it.
+                        const int rate = sample_rate;
+                        cb.on_audio_chunk = [&emit, rate, chunk_idx = 0](
                             const float* samples, int count
                         ) mutable {
                             nlohmann::json ev;
                             ev["data"] = routes::encode_pcm_f32_base64(samples, count);
                             ev["audio_format"] = "pcm_f32";
-                            ev["sample_rate"] = sample_rate;
+                            ev["sample_rate"] = rate;
                             ev["chunk_index"] = chunk_idx++;
                             ev["num_samples"] = count;
                             emit(routes::sse_event("audio", ev));

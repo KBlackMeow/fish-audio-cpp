@@ -137,7 +137,6 @@ add_library(fish_core STATIC
   src/engine/dac_engine.cc
   src/engine/scheduler.cc
   src/engine/inference_pipeline.cc
-  src/engine/semantic_sampler.cc
   src/engine/text_split.cc
   src/server/http_server.cc
   src/server/routes.cc
@@ -213,6 +212,7 @@ add_executable(test_fish
   tests/test_model_loader.cc
   tests/test_http_server_compat.cc
   tests/test_host_logic.cc
+  tests/test_stream_schedule.cc
 )
 target_link_libraries(test_fish PRIVATE fish_core GTest::gtest GTest::gtest_main)
 if(WIN32)

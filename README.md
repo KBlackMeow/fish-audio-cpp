@@ -512,9 +512,9 @@ curl -X POST http://localhost:8080/v1/tts/with-ref/stream \
 | `ref_audio_format` | `auto` | `wav`、`pcm_f32`、`auto` |
 | `ref_sample_rate` | 模型采样率 | `pcm_f32` 参考音频的原始采样率，服务端会重采样 |
 
-流式首个音频块为 4 帧（约 0.19 秒音频），之后逐步增大到 24 帧。每个解码窗口默认带
-32 帧左上下文，可用环境变量 `FISH_STREAM_LEFT_CONTEXT`（0–512）调整：越大越接近整段
-解码的结果，开销也越高。
+流式首个音频块为 8 帧（约 0.37 秒音频），之后按 10、16、24 帧增大。每个解码窗口默认带
+128 帧左上下文，可用环境变量 `FISH_STREAM_LEFT_CONTEXT`（0–512）调整：越大越接近整段
+解码的结果，开销也越高。上下文过短（8 帧）时分块衔接处能听到爆音。
 
 ### 服务器信息
 
@@ -590,7 +590,7 @@ fish-audio-cpp/
 │   ├── main.cc                    # CLI + Server 入口
 │   ├── audio/                     # WAV 解析与重采样（CLI 与 HTTP 共用）
 │   ├── engine/
-│   │   ├── semantic_sampler.cc/.h # 带重复惩罚的语义采样
+│   │   ├── stream_schedule.h      # 流式音频分块调度
 │   │   ├── text_split.cc/.h       # 长文本分段
 │   │   ├── dual_ar_engine.cc/.h   # Qwen3 DualAR 推理（文本→VQ codes）
 │   │   ├── dac_engine.cc/.h       # DAC codec 推理（VQ codes→音频）

@@ -71,6 +71,24 @@ void paged_attention_decode(
     cudaStream_t stream = 0
 );
 
+// Writes one sequence's K/V into the paged cache at positions
+// [start_pos, start_pos + T). Tokens in unmapped blocks (-1) are skipped.
+void paged_kv_write(
+    const __half* k,               // [n_kv, T, D] head-major
+    const __half* v,               // [n_kv, T, D] head-major
+    __half* k_cache,               // [MAX_BLOCKS, N_LAYERS, n_kv, 16, D]
+    __half* v_cache,               // same layout
+    const int32_t* block_table,    // [max_blocks_per_seq]
+    int max_blocks_per_seq,
+    int start_pos,
+    int T,
+    int n_kv_heads,
+    int head_dim,
+    int layer_idx,
+    int n_cache_layers,
+    cudaStream_t stream = 0
+);
+
 // RAS (Repetition Aware Sampling): replaces main token with
 // high-temp token if semantic repetition detected
 void ras_sample(
@@ -206,6 +224,26 @@ void sample_top_k_top_p_semantic_eos(
     cudaStream_t stream = 0
 );
 
+// Resample out_tokens at high temperature only when its current semantic token
+// appears in the semantic/RAS history window. The output may alias the input.
+void sample_top_k_top_p_semantic_eos_if_repeated(
+    const __half* logits,
+    int32_t* out_tokens,
+    const int32_t* previous_tokens,
+    int batch_size,
+    int total_vocab_size,
+    int semantic_start,
+    int semantic_size,
+    int eos_id,
+    int semantic_end,
+    int win_size,
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t seed,
+    cudaStream_t stream = 0
+);
+
 // Compact layout: [semantic_size contiguous logits, one EOS logit].
 void sample_top_k_top_p_semantic_eos_compact(
     const __half* logits,
@@ -218,6 +256,38 @@ void sample_top_k_top_p_semantic_eos_compact(
     float top_p,
     int top_k,
     uint64_t seed,
+    cudaStream_t stream = 0
+);
+
+// Semantic sampling with repetition penalty and repetition-aware resampling.
+constexpr int kRasWindow = 10;
+
+struct PenalizedSampling {
+    float repetition_penalty;      // applied to candidates flagged in `seen`
+    float temperature;
+    float top_p;
+    int top_k;
+    float uniform;                 // random draw in [0, 1)
+    // If the picked semantic token is in `window`, pick again with these.
+    float repeat_temperature;
+    float repeat_top_p;
+    float repeat_uniform;
+    int32_t window[kRasWindow];    // recent semantic token ids, -1 = empty
+    int32_t mark_seen;             // token flagged in `seen` afterwards, -1 = none
+};
+
+// Candidates are the semantic range followed by EOS. top-p is measured against
+// the softmax over all candidates. Writes one absolute token id, or -1 if any
+// candidate logit is not finite.
+void sample_semantic_penalized(
+    const __half* logits,     // compact [semantic_size + 1], else indexed by token id
+    int32_t* out_token,       // [1]
+    uint8_t* seen,            // [semantic_size + 1], read, then updated
+    bool compact_logits,
+    int semantic_start,
+    int semantic_size,
+    int eos_id,
+    const PenalizedSampling& params,
     cudaStream_t stream = 0
 );
 
@@ -294,23 +364,6 @@ void prefill_embedding_lookup(
     int semantic_begin_id,
     int semantic_end_id,
     float semantic_scale,
-    cudaStream_t stream = 0
-);
-
-// Scatter head-major K/V for n_tokens consecutive positions into the paged
-// cache. Positions with no physical block (-1) are skipped.
-void write_paged_kv_cache(
-    const __half* k,                   // [n_kv_heads, n_tokens, D]
-    const __half* v,                   // [n_kv_heads, n_tokens, D]
-    __half* k_cache,                   // [MAX_BLOCKS, N_LAYERS, n_kv_heads, 16, D]
-    __half* v_cache,
-    const int32_t* block_table,        // [MAX_BLOCKS_PER_SEQ]
-    int layer_idx,
-    int n_cache_layers,
-    int n_kv_heads,
-    int head_dim,
-    int token_start,                   // sequence position of the first token
-    int n_tokens,
     cudaStream_t stream = 0
 );
 

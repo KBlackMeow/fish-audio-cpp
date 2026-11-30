@@ -230,6 +230,19 @@ __global__ void float_to_half_kernel(
     if (idx < n) dst[idx] = __float2half(src[idx]);
 }
 
+// Batch=1 matrix-vector product. Each warp owns one output row and reads it in
+// 16-byte chunks (one per lane), so every thread works whatever the group size.
+constexpr int kMatVecRowsPerBlock = kThreads / 32;
+constexpr int kChunkBytes = 16;
+constexpr int kChunksPerRound = 4;  // overlaps the weight load latency
+
+__device__ __forceinline__ int dot_chunk(const int4& w, const int4& x, int dot) {
+    dot = __dp4a(w.x, x.x, dot);
+    dot = __dp4a(w.y, x.y, dot);
+    dot = __dp4a(w.z, x.z, dot);
+    return __dp4a(w.w, x.w, dot);
+}
+
 __global__ void int8_matvec_dequant_kernel(
     const int8_t* __restrict__ W,
     const __half* __restrict__ w_scale,
@@ -239,61 +252,59 @@ __global__ void int8_matvec_dequant_kernel(
     int M,
     int K,
     int groups,
-    int group_size)
+    int group_size,
+    bool chunked)  // W, K and group_size are all multiples of kChunkBytes
 {
-    int row = blockIdx.x;
+    const int row = blockIdx.x * kMatVecRowsPerBlock + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
     if (row >= M) return;
 
     const int8_t* w_row = W + static_cast<size_t>(row) * K;
+    const __half* row_scale = w_scale + static_cast<size_t>(row) * (groups == 1 ? 1 : groups);
     float local = 0.0f;
-    for (int g = 0; g < groups; ++g) {
-        int start = g * group_size;
-        int end = min(start + group_size, K);
-        if (start >= end) break;
 
-        const int8_t* w_group = w_row + start;
-        const int8_t* x_group = x_q + start;
-        int width = end - start;
-        int dot = 0;
-
-        int vec4 = width / 4;
-        const int* w4 = reinterpret_cast<const int*>(w_group);
-        const int* x4 = reinterpret_cast<const int*>(x_group);
-        for (int i = threadIdx.x; i < vec4; i += blockDim.x) {
-#if __CUDA_ARCH__ >= 610
-            dot = __dp4a(w4[i], x4[i], dot);
-#else
-            int base = i * 4;
-            dot += static_cast<int>(w_group[base + 0]) * static_cast<int>(x_group[base + 0]);
-            dot += static_cast<int>(w_group[base + 1]) * static_cast<int>(x_group[base + 1]);
-            dot += static_cast<int>(w_group[base + 2]) * static_cast<int>(x_group[base + 2]);
-            dot += static_cast<int>(w_group[base + 3]) * static_cast<int>(x_group[base + 3]);
-#endif
+    if (chunked) {
+        const int4* w4 = reinterpret_cast<const int4*>(w_row);
+        const int4* x4 = reinterpret_cast<const int4*>(x_q);
+        const int chunks = K / kChunkBytes;
+        const int chunks_per_group = group_size / kChunkBytes;
+        for (int first = lane; first < chunks; first += 32 * kChunksPerRound) {
+            int4 w[kChunksPerRound];
+            int4 x[kChunksPerRound];
+            #pragma unroll
+            for (int r = 0; r < kChunksPerRound; ++r) {
+                const int c = first + r * 32;
+                if (c < chunks) {
+                    w[r] = w4[c];
+                    x[r] = x4[c];
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < kChunksPerRound; ++r) {
+                const int c = first + r * 32;
+                if (c < chunks) {  // a chunk never straddles two groups
+                    const int g = groups == 1 ? 0 : c / chunks_per_group;
+                    local += static_cast<float>(dot_chunk(w[r], x[r], 0))
+                             * (__half2float(row_scale[g]) * x_scale[g]);
+                }
+            }
         }
-        for (int k = vec4 * 4 + threadIdx.x; k < width; k += blockDim.x) {
-            dot += static_cast<int>(w_group[k]) * static_cast<int>(x_group[k]);
+    } else {
+        for (int g = 0; g < groups; ++g) {
+            const int start = g * group_size;
+            const int end = min(start + group_size, K);
+            int dot = 0;
+            for (int k = start + lane; k < end; k += 32) {
+                dot += static_cast<int>(w_row[k]) * static_cast<int>(x_q[k]);
+            }
+            local += static_cast<float>(dot) * (__half2float(row_scale[g]) * x_scale[g]);
         }
-
-        float ws = groups == 1
-            ? __half2float(w_scale[row])
-            : __half2float(w_scale[static_cast<size_t>(row) * groups + g]);
-        local += static_cast<float>(dot) * ws * x_scale[g];
     }
 
-    __shared__ float reduce_buf[kThreads];
-    reduce_buf[threadIdx.x] = local;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            reduce_buf[threadIdx.x] += reduce_buf[threadIdx.x + stride];
-        }
-        __syncthreads();
+    for (int offset = 16; offset > 0; offset /= 2) {
+        local += __shfl_down_sync(0xffffffff, local, offset);
     }
-
-    if (threadIdx.x == 0) {
-        Y[row] = __float2half(reduce_buf[0]);
-    }
+    if (lane == 0) Y[row] = __float2half(local);
 }
 
 // Weight-only batch=1 path: avoid per-layer activation quantization and keep
@@ -476,9 +487,13 @@ void int8_dequant_gemm_fp16(
     int32_t beta = 0;
 
     if (N == 1) {
+        const bool chunked = reinterpret_cast<uintptr_t>(W) % kChunkBytes == 0 &&
+                             K % kChunkBytes == 0 && group_size % kChunkBytes == 0;
         auto launch_native_matvec = [&] {
-            int8_matvec_dequant_kernel<<<M, kThreads, 0, stream>>>(
-                W, scale, x_scale, x_q, Y, M, K, groups, group_size);
+            const int blocks_m = (M + kMatVecRowsPerBlock - 1) / kMatVecRowsPerBlock;
+            int8_matvec_dequant_kernel<<<blocks_m, kThreads, 0, stream>>>(
+                W, scale, x_scale, x_q, Y, M, K, groups, group_size, chunked);
+            CUDA_CHECK(cudaGetLastError());
         };
         if (profile) gemm_ms = measure_stream_op(ws, stream, launch_native_matvec);
         else launch_native_matvec();

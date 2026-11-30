@@ -426,9 +426,8 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
 
         // Write K/V to paged cache
         if (k_cache && v_cache && block_table) {
-            kernels::write_paged_kv_cache(
-                k_buf_, v_buf_, k_cache, v_cache, block_table, l, cfg_.n_layer,
-                n_kv, D, 0, T, stream_);
+            kernels::paged_kv_write(k_buf_, v_buf_, k_cache, v_cache, block_table,
+                                    max_blocks_per_seq, 0, T, n_kv, D, l, cfg_.n_layer, stream_);
         }
 
         // GPU prefill attention
@@ -501,7 +500,6 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
                                __half* k_cache, __half* v_cache,
                                const int32_t* block_table, const int32_t* seq_lens,
                                __half* output_embed, __half* fast_hidden,
-                               const int32_t* /*host_block_table*/,
                                int max_blocks_per_seq)
 {
     int dim = cfg_.dim, n_q = cfg_.n_head, n_kv = cfg_.n_local_heads, D = cfg_.head_dim;
@@ -523,43 +521,37 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
         calibrate_dump("attn", l, ws1_, B, dim, stream_);
         quantized_gemm(qkv_dim, B, dim, lw.wqkv, ws1_, ws2_);
 
-        // Split Q, K, V (B=1, so flat layout = head-major layout)
-        // ws2_ layout: [B, n_q*D | n_kv*D | n_kv*D]
-        size_t q_elems = (size_t)B * n_q * D;
-        size_t kv_elems = (size_t)B * n_kv * D;
-        CUDA_CHECK(cudaMemcpyAsync(q_buf_, ws2_, q_elems * sizeof(__half),
-                                   cudaMemcpyDeviceToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(k_buf_, ws2_ + B * n_q * D, kv_elems * sizeof(__half),
-                                   cudaMemcpyDeviceToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(v_buf_, ws2_ + B * (n_q + n_kv) * D, kv_elems * sizeof(__half),
-                                   cudaMemcpyDeviceToDevice, stream_));
+        // Q, K, V are used in place inside ws2_. With B=1 the flat layout
+        // [n_q*D | n_kv*D | n_kv*D] already is head-major.
+        __half* q = ws2_;
+        __half* k = ws2_ + static_cast<size_t>(B) * n_q * D;
+        __half* v = k + static_cast<size_t>(B) * n_kv * D;
 
         // QK-norm BEFORE RoPE (Qwen3 spec: normalize, then rotate)
         if (cfg_.attention_qk_norm) {
-            kernels::rms_norm(q_buf_, lw.q_norm.as<__half>(), q_buf_,
+            kernels::rms_norm(q, lw.q_norm.as<__half>(), q,
                               B * n_q, D, cfg_.norm_eps, stream_);
-            kernels::rms_norm(k_buf_, lw.k_norm.as<__half>(), k_buf_,
+            kernels::rms_norm(k, lw.k_norm.as<__half>(), k,
                               B * n_kv, D, cfg_.norm_eps, stream_);
         }
 
         // RoPE on Q and K (offset = token_pos for the new token)
-        kernels::rope_qk(q_buf_, k_buf_, rope_freqs_, B, n_q, n_kv, 1, D, token_pos, stream_);
+        kernels::rope_qk(q, k, rope_freqs_, B, n_q, n_kv, 1, D, token_pos, stream_);
 
         // Write K/V to paged cache at position token_pos
         if (k_cache && v_cache && block_table) {
-            kernels::write_paged_kv_cache(
-                k_buf_, v_buf_, k_cache, v_cache, block_table, l, cfg_.n_layer,
-                n_kv, D, token_pos, 1, stream_);
+            kernels::paged_kv_write(k, v, k_cache, v_cache, block_table, max_blocks_per_seq,
+                                    token_pos, 1, n_kv, D, l, cfg_.n_layer, stream_);
         }
 
         // Paged attention (decode kernel)
-        kernels::paged_attention_decode(q_buf_, k_cache, v_cache, block_table,
+        kernels::paged_attention_decode(q, k_cache, v_cache, block_table,
                                         seq_lens,
-                                        ws2_, B, n_q, D, max_blocks_per_seq,
+                                        attn_out_buf_, B, n_q, D, max_blocks_per_seq,
                                         sm_scale, l, cfg_.n_layer, n_kv, stream_);
 
         // Wo projection + residual
-        quantized_gemm(dim, B, n_q * D, lw.wo, ws2_, ws1_);
+        quantized_gemm(dim, B, n_q * D, lw.wo, attn_out_buf_, ws1_);
         kernels::residual_add(curr, ws1_, B * dim, stream_);
 
         // --- SwiGLU FFN ---
