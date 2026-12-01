@@ -29,6 +29,8 @@ if (-not $OutputDir) { $OutputDir = Join-Path $RootDir "output" }
 
 $Bin  = Join-Path $BuildDir "Release\fish-server.exe"
 $Seed = 42
+$Python = if ($env:PYTHON) { $env:PYTHON } else { "python" }
+$CheckWav = Join-Path $PSScriptRoot "check_wav.py"
 
 $CudaPath = $env:CUDA_PATH
 if (-not $CudaPath -or -not (Test-Path $CudaPath)) {
@@ -81,6 +83,15 @@ function Run-One {
         Write-Host "  FAILED (exit $LASTEXITCODE): $Tag" -ForegroundColor Red
         exit $LASTEXITCODE
     }
+    Test-Wav $OutWav
+}
+
+function Test-Wav {
+    & $Python $CheckWav @args
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  FAILED audio check" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
 }
 
 # ── build ──────────────────────────────────────────────────────────────────────
@@ -128,14 +139,22 @@ foreach ($m in $Models) {
     Write-Host "--- pure text (English) ---"
     Run-One -Tag "$($m.Tag)_english" -ModelDir $m.Dir -ExtraArgs @(
         "--text", "Hello world, this is a test of the speech synthesis system.",
-        "--max-tokens", "128"
+        "--max-tokens", "512"
     )
+
+    Write-Host "--- same seed, same audio ---"
+    Run-One -Tag "$($m.Tag)_english_again" -ModelDir $m.Dir -ExtraArgs @(
+        "--text", "Hello world, this is a test of the speech synthesis system.",
+        "--max-tokens", "512"
+    )
+    Test-Wav (Join-Path $OutputDir "$($m.Tag)_english_again.wav") `
+        --same-as (Join-Path $OutputDir "$($m.Tag)_english.wav")
 
     # ── pure text, Chinese ──────────────────────────────────────────────────
     Write-Host "--- pure text (Chinese) ---"
     Run-One -Tag "$($m.Tag)_chinese" -ModelDir $m.Dir -ExtraArgs @(
         "--text", "你好世界，这是一个语音合成测试。今天天气真好，我们出去散步吧。",
-        "--max-tokens", "128"
+        "--max-tokens", "512"
     )
 
     # ── voice clone, Nahida (English) ───────────────────────────────────────

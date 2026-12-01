@@ -4,10 +4,12 @@
 #include "model/loader.h"
 #include "kernels/int8_workspace.h"
 #include "utils/device_buffer.h"
+#include "utils/lru_cache.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -29,6 +31,8 @@ static constexpr int DAC_ACOUSTIC_CODEBOOK_SIZE = 1024;
 // (decoder workspace is about 2 MB per frame).
 static constexpr int DAC_MAX_DECODE_FRAMES = 1024;
 static constexpr int DAC_DECODE_CONTEXT_FRAMES = 256;
+// Most frames a stateful decode works on at once, which bounds its buffers.
+static constexpr int DAC_STREAM_PIECE_FRAMES = 128;
 // Attention window of the decoder's transformer (post_module), in frames.
 static constexpr int DAC_ATTENTION_WINDOW = 128;
 static constexpr int DAC_POST_LAYERS = 8;
@@ -78,7 +82,8 @@ public:
                 float* audio, int* audio_len, int max_audio_cap);
 
     // Decodes the next code_len frames of a stream: the output matches the
-    // corresponding part of a one-pass decode of the whole stream.
+    // corresponding part of a one-pass decode of the whole stream. Memory use
+    // does not grow with code_len.
     //   codes: [num_codebooks, code_len] on GPU
     void decode_stream(DacStreamState& state, const int32_t* codes, int code_len,
                        float* audio, int* audio_len, int max_audio_cap);
@@ -154,6 +159,20 @@ private:
     DeviceBuffer<__half> attn_ws_buf_;     // transformer attention workspace
     DeviceBuffer<float> ffn_f32_buf_;      // encoder pre_module FP32 FFN output
     DeviceBuffer<float> input_audio_buf_;  // padded encoder input
+
+    // cuDNN descriptors of recently used decoder convolutions
+    struct ConvPlan;
+    LruCache<std::string, std::unique_ptr<ConvPlan>> conv_plans_;
+    // The cached plan for `key`, filled in by `describe` on first use. The
+    // reference is valid until the next call.
+    template <typename Describe>
+    const ConvPlan& conv_plan(const std::string& key, const Describe& describe);
+    // padded [B, Cin, paddedL] -> dst [B, cw.c0, outL], including the bias.
+    // `key` names the weight.
+    void conv_forward(const std::string& key, const ConvWeight& cw, const __half* padded,
+                      __half* dst, int B, int Cin, int paddedL, int outL,
+                      int dilation, int stride, int groups);
+    void add_conv_bias(const ConvWeight& cw, const ConvPlan& plan, __half* y);
 
     // Attention inputs with the cached window in front (streaming)
     DeviceBuffer<__half> stream_q_buf_;

@@ -19,6 +19,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-$ROOT_DIR/output}"
 BIN="$BUILD_DIR/fish-server"
 
 SEED=42
+PYTHON="${PYTHON:-$(command -v python3 || command -v python)}"
 
 # ── models ────────────────────────────────────────────────────────────────────
 
@@ -40,6 +41,7 @@ run_one() {
   "$BIN" --model-dir "$model_dir" \
     --output "$out" --seed "$SEED" \
     "$@" 2>&1 | grep -E '(Resolved|first sem|Generated|Audio|WAV|GPU)'
+  "$PYTHON" "$ROOT_DIR/scripts/check_wav.py" "$out"
 }
 
 # ── CLI ────────────────────────────────────────────────────────────────────
@@ -90,14 +92,21 @@ for m in "${MODELS[@]}"; do
   echo "--- pure text (English) ---"
   run_one "${m_tag}_english" "$m_dir" \
     --text "Hello world, this is a test of the speech synthesis system." \
-    --max-tokens 128
+    --max-tokens 512
+
+  echo "--- same seed, same audio ---"
+  run_one "${m_tag}_english_again" "$m_dir" \
+    --text "Hello world, this is a test of the speech synthesis system." \
+    --max-tokens 512
+  "$PYTHON" "$ROOT_DIR/scripts/check_wav.py" "$OUTPUT_DIR/${m_tag}_english_again.wav" \
+    --same-as "$OUTPUT_DIR/${m_tag}_english.wav"
 
   # ── pure text, Chinese ──────────────────────────────────────────────────
 
   echo "--- pure text (Chinese) ---"
   run_one "${m_tag}_chinese" "$m_dir" \
     --text "你好世界，这是一个语音合成测试。今天天气真好，我们出去散步吧。" \
-    --max-tokens 128
+    --max-tokens 512
 
   # ── voice clone, Nahida (English) ───────────────────────────────────────
 

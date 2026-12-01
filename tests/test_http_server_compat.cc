@@ -102,26 +102,6 @@ TEST(HttpServerCompatTest, RejectsInvalidCompatibilityValues) {
         std::runtime_error);
 }
 
-TEST(HttpServerCompatTest, RejectsReferenceAudioLongerThanThirtySeconds) {
-    routes::DecodedAudio audio;
-    audio.sample_rate = 100;
-    audio.samples.resize(3001);
-
-    try {
-        detail::validate_reference_duration(audio);
-        FAIL() << "Expected an over-length reference audio error";
-    } catch (const std::runtime_error& error) {
-        EXPECT_NE(std::string(error.what()).find("30.0"), std::string::npos);
-    }
-}
-
-TEST(HttpServerCompatTest, AcceptsReferenceAudioAtThirtySeconds) {
-    routes::DecodedAudio audio;
-    audio.sample_rate = 100;
-    audio.samples.resize(3000);
-    EXPECT_NO_THROW(detail::validate_reference_duration(audio));
-}
-
 TEST(HttpServerCompatTest, TimeStretchChangesDurationAndKeepsDefaultUnchanged) {
     constexpr int sample_rate = 1000;
     std::vector<float> audio(sample_rate * 4);

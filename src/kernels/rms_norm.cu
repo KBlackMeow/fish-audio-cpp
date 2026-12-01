@@ -1,5 +1,6 @@
 // src/kernels/rms_norm.cu
 #include "kernels/kernels.h"
+#include "kernels/residual_sum.cuh"
 #include "utils/cuda_utils.h"
 #include <cuda_fp16.h>
 
@@ -7,8 +8,12 @@ namespace fish::kernels {
 
 static constexpr int KWARP = 32;
 
-__global__ void rms_norm_kernel(
-    const __half* __restrict__ x,
+// RMSNorm of the token this block works on. load(at) is called once for every
+// element of the token before x[at] is read again.
+template <typename Load>
+__device__ void rms_norm_token(
+    const Load& load,
+    const __half* x,
     const __half* __restrict__ weight,
     __half* __restrict__ out,
     int dim,
@@ -21,7 +26,7 @@ __global__ void rms_norm_kernel(
 
     float local_sum = 0.0f;
     for (int i = tid; i < dim; i += blockDim.x) {
-        float val = __half2float(x[token_idx * dim + i]);
+        float val = __half2float(load(token_idx * dim + i));
         local_sum += val * val;
     }
 
@@ -57,6 +62,56 @@ __global__ void rms_norm_kernel(
     }
 }
 
+__global__ void rms_norm_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ weight,
+    __half* __restrict__ out,
+    int dim,
+    float eps
+) {
+    rms_norm_token([&](int at) { return x[at]; }, x, weight, out, dim, eps);
+}
+
+__global__ void residual_add_rms_norm_kernel(
+    __half* __restrict__ x,
+    const __half* __restrict__ delta,
+    const __half* __restrict__ weight,
+    __half* __restrict__ out,
+    int dim,
+    float eps
+) {
+    rms_norm_token(
+        [&](int at) {
+            const __half sum = residual_sum(x[at], delta[at]);
+            x[at] = sum;
+            return sum;
+        },
+        x, weight, out, dim, eps);
+}
+
+// One block per token; shmem holds one partial sum per warp.
+static int rms_norm_threads(int dim) {
+    const int threads = static_cast<int>(next_pow2(static_cast<size_t>(dim)));
+    return threads > 1024 ? 1024 : threads;
+}
+
+void residual_add_rms_norm(
+    __half* x,
+    const __half* delta,
+    const __half* weight,
+    __half* out,
+    int n_tokens,
+    int dim,
+    float eps,
+    cudaStream_t stream
+) {
+    const int threads = rms_norm_threads(dim);
+    const int shmem = ((threads + KWARP - 1) / KWARP) * sizeof(float);
+    residual_add_rms_norm_kernel<<<n_tokens, threads, shmem, stream>>>(
+        x, delta, weight, out, dim, eps);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void rms_norm(
     const __half* x,
     const __half* weight,
@@ -66,9 +121,8 @@ void rms_norm(
     float eps,
     cudaStream_t stream
 ) {
-    int threads = static_cast<int>(next_pow2(static_cast<size_t>(dim)));
-    if (threads > 1024) threads = 1024;
-    int shmem = ((threads + KWARP - 1) / KWARP) * sizeof(float);
+    const int threads = rms_norm_threads(dim);
+    const int shmem = ((threads + KWARP - 1) / KWARP) * sizeof(float);
 
     rms_norm_kernel<<<n_tokens, threads, shmem, stream>>>(
         x, weight, out, dim, eps);

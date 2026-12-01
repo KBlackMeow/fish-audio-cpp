@@ -137,29 +137,8 @@ void dump_device_f16(const std::string& name, const __half* d, const std::vector
     write_f32_tensor(prefix + "_" + name + ".bin", shape, hf.data(), n);
 }
 
-// cuDNN descriptors for one 2-D convolution, destroyed on every exit path.
-struct ConvDescriptors {
-    cudnnTensorDescriptor_t x = nullptr;
-    cudnnTensorDescriptor_t y = nullptr;
-    cudnnFilterDescriptor_t w = nullptr;
-    cudnnConvolutionDescriptor_t conv = nullptr;
-
-    ConvDescriptors() = default;
-    ConvDescriptors(const ConvDescriptors&) = delete;
-    ConvDescriptors& operator=(const ConvDescriptors&) = delete;
-    void create() {
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&x));
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y));
-        CUDNN_CHECK(cudnnCreateFilterDescriptor(&w));
-        CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv));
-    }
-    ~ConvDescriptors() {
-        if (x) cudnnDestroyTensorDescriptor(x);
-        if (y) cudnnDestroyTensorDescriptor(y);
-        if (w) cudnnDestroyFilterDescriptor(w);
-        if (conv) cudnnDestroyConvolutionDescriptor(conv);
-    }
-};
+// Plans are kept per input shape. A stream uses about 32 per chunk size.
+constexpr std::size_t kMaxConvPlans = 1024;
 
 std::vector<__half> fuse_weight_norm(const TensorView& g_tv, const TensorView& v_tv) {
     int c0 = static_cast<int>(v_tv.shape[0]);
@@ -188,12 +167,91 @@ std::vector<__half> fuse_weight_norm(const TensorView& g_tv, const TensorView& v
 
 }  // namespace
 
+// What cuDNN needs to run one convolution on one input shape, destroyed on
+// every exit path.
+struct DACEngine::ConvPlan {
+    cudnnTensorDescriptor_t x = nullptr;
+    cudnnTensorDescriptor_t y = nullptr;
+    cudnnFilterDescriptor_t w = nullptr;
+    cudnnConvolutionDescriptor_t conv = nullptr;
+    cudnnTensorDescriptor_t bias = nullptr;  // [1, channels of y, 1, 1]
+    size_t workspace_bytes = 0;
+
+    ConvPlan() {
+        CUDNN_CHECK(cudnnCreateTensorDescriptor(&x));
+        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y));
+        CUDNN_CHECK(cudnnCreateFilterDescriptor(&w));
+        CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv));
+        CUDNN_CHECK(cudnnCreateTensorDescriptor(&bias));
+    }
+    ConvPlan(const ConvPlan&) = delete;
+    ConvPlan& operator=(const ConvPlan&) = delete;
+    ~ConvPlan() {
+        if (x) cudnnDestroyTensorDescriptor(x);
+        if (y) cudnnDestroyTensorDescriptor(y);
+        if (w) cudnnDestroyFilterDescriptor(w);
+        if (conv) cudnnDestroyConvolutionDescriptor(conv);
+        if (bias) cudnnDestroyTensorDescriptor(bias);
+    }
+};
+
+template <typename Describe>
+const DACEngine::ConvPlan& DACEngine::conv_plan(const std::string& key,
+                                                const Describe& describe) {
+    if (auto* cached = conv_plans_.get(key)) return **cached;
+    auto plan = std::make_unique<ConvPlan>();
+    describe(*plan);
+    const ConvPlan& result = *plan;
+    conv_plans_.put(key, std::move(plan));
+    return result;
+}
+
+void DACEngine::add_conv_bias(const ConvWeight& cw, const ConvPlan& plan, __half* y) {
+    float alpha = 1.0f, beta = 1.0f;
+    CUDNN_CHECK(cudnnAddTensor(cudnn_, &alpha, plan.bias, cw.bias, &beta, plan.y, y));
+}
+
+void DACEngine::conv_forward(const std::string& key, const ConvWeight& cw,
+                             const __half* padded, __half* dst, int B, int Cin,
+                             int paddedL, int outL, int dilation, int stride, int groups) {
+    const int Cout = cw.c0;
+    const std::string plan_key = key + '/' + std::to_string(B) + '/' +
+        std::to_string(paddedL) + '/' + std::to_string(dilation) + '/' +
+        std::to_string(stride) + '/' + std::to_string(groups);
+    const ConvPlan& plan = conv_plan(plan_key, [&](ConvPlan& p) {
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.x, CUDNN_TENSOR_NCHW,
+                                               CUDNN_DATA_HALF, B, Cin, 1, paddedL));
+        CUDNN_CHECK(cudnnSetFilter4dDescriptor(p.w, CUDNN_DATA_HALF,
+                                               CUDNN_TENSOR_NCHW, Cout, Cin / groups, 1, cw.k));
+        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(p.conv, 0, 0, 1, stride, 1, dilation,
+                                                    CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+        CUDNN_CHECK(cudnnSetConvolutionGroupCount(p.conv, groups));
+        CUDNN_CHECK(cudnnSetConvolutionMathType(p.conv, CUDNN_TENSOR_OP_MATH));
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.y, CUDNN_TENSOR_NCHW,
+                                               CUDNN_DATA_HALF, B, Cout, 1, outL));
+        CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.bias, CUDNN_TENSOR_NCHW,
+                                               CUDNN_DATA_HALF, 1, Cout, 1, 1));
+        CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
+            cudnn_, p.x, p.w, p.conv, p.y,
+            CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, &p.workspace_bytes));
+    });
+    const size_t ws_size = plan.workspace_bytes;
+    void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
+    float alpha = 1.0f, beta = 0.0f;
+    CUDNN_CHECK(cudnnConvolutionForward(
+        cudnn_, &alpha, plan.x, padded, plan.w, cw.weight, plan.conv,
+        CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, ws, ws_size,
+        &beta, plan.y, dst));
+    add_conv_bias(cw, plan, dst);
+}
+
 // ---------------------------------------------------------------------------
 // Constructor
 // ---------------------------------------------------------------------------
 DACEngine::DACEngine(const DACConfig& cfg, ModelLoader&& loader,
                      cublasHandle_t cublas, cudnnHandle_t cudnn, cudaStream_t stream)
-    : cfg_(cfg), loader_(std::move(loader)), cublas_(cublas), cudnn_(cudnn), stream_(stream)
+    : cfg_(cfg), loader_(std::move(loader)), cublas_(cublas), cudnn_(cudnn), stream_(stream),
+      conv_plans_(kMaxConvPlans)
 {
     spdlog::info("DACEngine: hop={} sample_rate={} num_codebooks={}",
                  cfg_.hop_length(), cfg_.sample_rate, cfg_.num_codebooks);
@@ -646,19 +704,6 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
                              batch_size * DAC_LATENT_DIM * code_len, stream_);
     dump_device_f32("rvq", latent_buf_.get(), {batch_size, DAC_LATENT_DIM, code_len});
 
-    auto add_bias = [&](const ConvWeight& cw, __half* dst, int B, int C, int L) {
-        cudnnTensorDescriptor_t y_desc, b_desc;
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&y_desc));
-        CUDNN_CHECK(cudnnCreateTensorDescriptor(&b_desc));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(y_desc, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, C, 1, L));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(b_desc, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, 1, C, 1, 1));
-        float alpha = 1.0f, beta = 1.0f;
-        CUDNN_CHECK(cudnnAddTensor(cudnn_, &alpha, b_desc, cw.bias, &beta, y_desc, dst));
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
-        CUDNN_CHECK(cudnnDestroyTensorDescriptor(b_desc));
-    };
 
     // src [B, C, L] with `frames` earlier columns in front: the stream's last
     // inputs under this name, or zeros without a stream (and at its start).
@@ -709,29 +754,7 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
 
         __half* padded = with_history(key, src, B, Cin, L, pad_left);
 
-        ConvDescriptors d;
-        d.create();
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.x, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, Cin, 1, paddedL));
-        CUDNN_CHECK(cudnnSetFilter4dDescriptor(d.w, CUDNN_DATA_HALF,
-                                               CUDNN_TENSOR_NCHW, Cout, Cin, 1, cw.k));
-        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(d.conv, 0, 0, stride, 1, 1, dilation,
-                                                    CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
-        CUDNN_CHECK(cudnnSetConvolutionGroupCount(d.conv, groups));
-        CUDNN_CHECK(cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.y, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, Cout, 1, outL));
-        size_t ws_size = 0;
-        CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
-            cudnn_, d.x, d.w, d.conv, d.y,
-            CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, &ws_size));
-        void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
-        float alpha = 1.0f, beta = 0.0f;
-        CUDNN_CHECK(cudnnConvolutionForward(
-            cudnn_, &alpha, d.x, padded, d.w, cw.weight, d.conv,
-            CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, ws, ws_size,
-            &beta, d.y, dst));
-        add_bias(cw, dst, B, Cout, outL);
+        conv_forward(key, cw, padded, dst, B, Cin, paddedL, outL, dilation, stride, groups);
         return outL;
     };
 
@@ -886,28 +909,32 @@ int DACEngine::decode_waveform_native(int batch_size, int code_len, float* audio
         int outL = L * stride;
         __half* out_full = conv_full_buf_.reserve(static_cast<size_t>(B) * Cout * fullL);
 
-        ConvDescriptors d;
-        d.create();
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.x, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, Cin, 1, inL));
-        CUDNN_CHECK(cudnnSetFilter4dDescriptor(d.w, CUDNN_DATA_HALF,
-                                               CUDNN_TENSOR_NCHW, Cin, Cout, 1, cw.k));
-        CUDNN_CHECK(cudnnSetConvolution2dDescriptor(d.conv, 0, 0, 1, stride, 1, 1,
-                                                    CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
-        CUDNN_CHECK(cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH));
-        CUDNN_CHECK(cudnnSetTensor4dDescriptor(d.y, CUDNN_TENSOR_NCHW,
-                                               CUDNN_DATA_HALF, B, Cout, 1, fullL));
-        size_t ws_size = 0;
-        CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
-            cudnn_, d.w, d.x, d.conv, d.y,
-            CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, &ws_size));
+        const std::string plan_key = key + '/' + std::to_string(B) + '/' +
+            std::to_string(inL) + '/' + std::to_string(stride);
+        const ConvPlan& plan = conv_plan(plan_key, [&](ConvPlan& p) {
+            CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.x, CUDNN_TENSOR_NCHW,
+                                                   CUDNN_DATA_HALF, B, Cin, 1, inL));
+            CUDNN_CHECK(cudnnSetFilter4dDescriptor(p.w, CUDNN_DATA_HALF,
+                                                   CUDNN_TENSOR_NCHW, Cin, Cout, 1, cw.k));
+            CUDNN_CHECK(cudnnSetConvolution2dDescriptor(p.conv, 0, 0, 1, stride, 1, 1,
+                                                        CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+            CUDNN_CHECK(cudnnSetConvolutionMathType(p.conv, CUDNN_TENSOR_OP_MATH));
+            CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.y, CUDNN_TENSOR_NCHW,
+                                                   CUDNN_DATA_HALF, B, Cout, 1, fullL));
+            CUDNN_CHECK(cudnnSetTensor4dDescriptor(p.bias, CUDNN_TENSOR_NCHW,
+                                                   CUDNN_DATA_HALF, 1, Cout, 1, 1));
+            CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
+                cudnn_, p.w, p.x, p.conv, p.y,
+                CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, &p.workspace_bytes));
+        });
+        const size_t ws_size = plan.workspace_bytes;
         void* ws = ws_size ? conv_ws_buf_.reserve(ws_size) : nullptr;
         float alpha = 1.0f, beta = 0.0f;
         CUDNN_CHECK(cudnnConvolutionBackwardData(
-            cudnn_, &alpha, d.w, cw.weight, d.x, input, d.conv,
+            cudnn_, &alpha, plan.w, cw.weight, plan.x, input, plan.conv,
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_1, ws, ws_size,
-            &beta, d.y, out_full));
-        add_bias(cw, out_full, B, Cout, fullL);
+            &beta, plan.y, out_full));
+        add_conv_bias(cw, plan, out_full);
         kernels::crop_time_fp16(out_full, dst, B, Cout, fullL, outL, replay * stride, stream_);
         return outL;
     };
@@ -1062,7 +1089,7 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         return dw.out;
     };
 
-    // Custom conv (no cuDNN, handles dilation correctly)
+    // cuDNN, except for the shapes the custom kernels handle.
     auto enc_conv1d = [&](const std::string& key, const __half* src, __half* dst,
                           int Bc, int Cin, int Lc, int dilation, int groups, int stride) -> int {
         const auto& cw = conv_weights_.at(key);
@@ -1082,7 +1109,10 @@ int DACEngine::encode_waveform_native(const float* audio, int batch_size, int au
         } else if (Cin == 1 && groups == 1 && stride == 1 && dilation == 1) {
             kernels::conv1d_cin1_fp16(padded, cw.weight, cw.bias, dst,
                                       Bc, Cout, Lc, k, paddedL, stream_);
+        } else if (paddedL == (outL - 1) * stride + k_eff) {
+            conv_forward(key, cw, padded, dst, Bc, Cin, paddedL, outL, dilation, stride, groups);
         } else {
+            // cuDNN would produce more than outL positions from this input.
             kernels::strided_conv1d_fp16(padded, cw.weight, cw.bias, dst,
                                          Bc, Cin, Cout, Lc, outL, k, stride, dilation, paddedL, stream_);
         }
@@ -1410,10 +1440,8 @@ void DACEngine::decode_stream(DacStreamState& state, const int32_t* codes, int c
     if (samples_per_frame * code_len > max_audio_cap)
         throw std::runtime_error("DACEngine::decode_stream: output audio buffer is too small");
 
-    // The attention window plus a piece must fit the one-pass limit.
-    constexpr int kMaxPiece = DAC_MAX_DECODE_FRAMES - DAC_ATTENTION_WINDOW;
     for (int done = 0; done < code_len;) {
-        const int frames = std::min(kMaxPiece, code_len - done);
+        const int frames = std::min(DAC_STREAM_PIECE_FRAMES, code_len - done);
         const int32_t* piece = codes;
         if (frames != code_len) {
             int32_t* window = window_codes_buf_.reserve(

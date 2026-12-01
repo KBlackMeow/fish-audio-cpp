@@ -33,6 +33,15 @@ public:
         total_ += cost;
     }
 
+    // Drops every entry; false if there was none.
+    bool clear() {
+        const bool had_entries = !entries_.empty();
+        index_.clear();
+        entries_.clear();
+        total_ = 0;
+        return had_entries;
+    }
+
     std::size_t size() const { return entries_.size(); }
     std::size_t total_cost() const { return total_; }
     std::size_t budget() const { return budget_; }

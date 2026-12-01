@@ -108,41 +108,11 @@ void paged_kv_write(
     cudaStream_t stream = 0
 );
 
-// RAS (Repetition Aware Sampling): replaces main token with
-// high-temp token if semantic repetition detected
-void ras_sample(
-    int32_t* main_token,           // [B, 1]  in-place
-    const int32_t* high_token,     // [B, 1]
-    const int32_t* previous_tokens, // [B, 5, RAS_WIN_SIZE]
-    int32_t semantic_begin_id,
-    int32_t semantic_end_id,
-    int batch_size,
-    int win_size,
-    cudaStream_t stream = 0
-);
-
-void semantic_history_update(
-    int32_t* previous_tokens,      // [B, 5, win_size], updates semantic row only
-    const int32_t* next_token,     // [B]
-    int batch_size,
-    int win_size,
-    cudaStream_t stream = 0
-);
-
 void semantic_to_codebook0(
     const int32_t* semantic_token, // [B]
     int32_t* codebook0,            // [B]
     int semantic_begin_id,
     int codebook_size,
-    int batch_size,
-    cudaStream_t stream = 0
-);
-
-void pack_semantic_codebooks(
-    const int32_t* semantic_token, // [B]
-    const int32_t* codebook_tokens,// [B, num_codebooks]
-    int32_t* packed,               // [B, 1 + num_codebooks]
-    int num_codebooks,
     int batch_size,
     cudaStream_t stream = 0
 );
@@ -172,6 +142,13 @@ void mul_forward(
 );
 
 // Element-wise add: a = a + b
+// silu_forward followed by mul_forward, in one pass: a = silu(a) * b.
+void silu_mul_forward(__half* a, const __half* b, int n, cudaStream_t stream = 0);
+
+// residual_add(x, delta) followed by rms_norm(x, weight, out), in one pass.
+void residual_add_rms_norm(__half* x, const __half* delta, const __half* weight, __half* out,
+                           int n_tokens, int dim, float eps, cudaStream_t stream = 0);
+
 void residual_add(
     __half* a,
     const __half* b,
@@ -236,26 +213,6 @@ void sample_top_k_top_p_semantic_eos(
     int semantic_start,
     int semantic_size,
     int eos_id,
-    float temperature,
-    float top_p,
-    int top_k,
-    uint64_t seed,
-    cudaStream_t stream = 0
-);
-
-// Resample out_tokens at high temperature only when its current semantic token
-// appears in the semantic/RAS history window. The output may alias the input.
-void sample_top_k_top_p_semantic_eos_if_repeated(
-    const __half* logits,
-    int32_t* out_tokens,
-    const int32_t* previous_tokens,
-    int batch_size,
-    int total_vocab_size,
-    int semantic_start,
-    int semantic_size,
-    int eos_id,
-    int semantic_end,
-    int win_size,
     float temperature,
     float top_p,
     int top_k,

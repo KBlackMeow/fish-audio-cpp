@@ -45,6 +45,8 @@ constexpr int kMaxHistoryFrames = 4096;
 constexpr std::size_t kMaxReferences = 8;
 constexpr double kMaxReferenceSeconds = 30.0;        // each clip
 constexpr double kMaxTotalReferenceSeconds = 90.0;   // all clips of a request
+// Default for text and each reference transcript, in Unicode code points.
+constexpr std::size_t kDefaultMaxTextChars = 5000;
 
 struct GenerationParams {
     int max_new_tokens = 512;  // 0 selects kMaxNewTokens
@@ -64,11 +66,14 @@ void validate_generation_params(GenerationParams* params);
 // letters, digits, '-', '_', ' ' and non-ASCII (UTF-8) bytes.
 void validate_reference_id(const std::string& id);
 
+// Throws InvalidRequest if text holds more than max_chars Unicode code points.
+void validate_text_length(const std::string& text, std::size_t max_chars);
+
 nlohmann::json parse_request_body(const httplib::Request& req, bool* msgpack);
 CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
                                           bool msgpack,
-                                          int sample_rate);
-void validate_reference_duration(const routes::DecodedAudio& audio);
+                                          int sample_rate,
+                                          std::size_t max_text_chars = kDefaultMaxTextChars);
 
 }  // namespace detail
 
@@ -85,6 +90,7 @@ public:
         // Threads beyond max_pending, kept free for health checks and errors.
         int spare_threads = 4;
         std::size_t max_body_bytes = 64 * 1024 * 1024;
+        std::size_t max_text_chars = detail::kDefaultMaxTextChars;
         std::string api_key;      // empty: no authentication
         std::string cors_origin;  // empty: no CORS headers
     };

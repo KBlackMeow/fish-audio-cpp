@@ -582,6 +582,93 @@ TEST_F(KernelTest, ResidualAdd) {
     CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
 }
 
+// The transformer residual stream runs close to the FP16 limit, so it must not
+// turn into infinity there. NaN stays visible.
+TEST_F(KernelTest, ResidualAddSaturatesAtTheFp16Limit) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<__half> h_a = {to_half(60000.f), to_half(-60000.f), to_half(nan),
+                                     to_half(58528.f)};
+    const std::vector<__half> h_b = {to_half(20000.f), to_half(-20000.f), to_half(1.f),
+                                     to_half(-28.f)};
+    DeviceBuffer<__half> d_a(h_a.size()), d_b(h_b.size());
+    CUDA_CHECK(cudaMemcpy(d_a.get(), h_a.data(), h_a.size() * sizeof(__half),
+                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b.get(), h_b.data(), h_b.size() * sizeof(__half),
+                          cudaMemcpyHostToDevice));
+    residual_add(d_a.get(), d_b.get(), static_cast<int>(h_a.size()), stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    std::vector<__half> out(h_a.size());
+    CUDA_CHECK(cudaMemcpy(out.data(), d_a.get(), out.size() * sizeof(__half),
+                          cudaMemcpyDeviceToHost));
+    EXPECT_EQ(to_float(out[0]), 65504.f);
+    EXPECT_EQ(to_float(out[1]), -65504.f);
+    EXPECT_TRUE(std::isnan(to_float(out[2])));
+    EXPECT_EQ(to_float(out[3]), 58496.f);  // representable: unchanged behaviour
+}
+
+// ── Fused AR-loop kernels ───────────────────────────────────────────────────
+// Fusing saves kernel launches only: the bits must stay what the separate
+// kernels produce, so that a seed keeps giving the same audio.
+static std::vector<__half> random_halves(size_t n, float spread, unsigned seed) {
+    std::mt19937 gen(seed);
+    std::uniform_real_distribution<float> dist(-spread, spread);
+    std::vector<__half> out(n);
+    for (auto& v : out) v = __float2half(dist(gen));
+    return out;
+}
+
+static std::vector<__half> download(const DeviceBuffer<__half>& buffer, size_t n) {
+    std::vector<__half> out(n);
+    CUDA_CHECK(cudaMemcpy(out.data(), buffer.get(), n * sizeof(__half), cudaMemcpyDeviceToHost));
+    return out;
+}
+
+static void upload(DeviceBuffer<__half>& buffer, const std::vector<__half>& data) {
+    CUDA_CHECK(cudaMemcpy(buffer.reserve(data.size()), data.data(),
+                          data.size() * sizeof(__half), cudaMemcpyHostToDevice));
+}
+
+static bool same_bits(const std::vector<__half>& a, const std::vector<__half>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(__half)) == 0;
+}
+
+TEST_F(KernelTest, SiluMulMatchesSeparateKernels) {
+    for (const int n : {1, 255, 15360, 100003}) {
+        const auto gate = random_halves(n, 40.0f, 1), up = random_halves(n, 40.0f, 2);
+        DeviceBuffer<__half> a, b, c;
+        upload(a, gate);
+        upload(b, up);
+        upload(c, gate);
+        silu_forward(a.get(), n, stream_);
+        mul_forward(a.get(), b.get(), n, stream_);
+        silu_mul_forward(c.get(), b.get(), n, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        EXPECT_TRUE(same_bits(download(a, n), download(c, n))) << n;
+    }
+}
+
+TEST_F(KernelTest, ResidualRmsNormMatchesSeparateKernels) {
+    for (const auto& [tokens, dim] : std::vector<std::pair<int, int>>{
+             {1, 2560}, {1, 1024}, {37, 2560}, {3, 100}}) {
+        const int n = tokens * dim;
+        // Large enough for some sums to saturate.
+        const auto x = random_halves(n, 60000.0f, 3), delta = random_halves(n, 20000.0f, 4);
+        DeviceBuffer<__half> weight, x_a, x_b, d, out_a(n), out_b(n);
+        upload(weight, random_halves(dim, 2.0f, 5));
+        upload(x_a, x);
+        upload(x_b, x);
+        upload(d, delta);
+        residual_add(x_a.get(), d.get(), n, stream_);
+        rms_norm(x_a.get(), weight.get(), out_a.get(), tokens, dim, 1e-6f, stream_);
+        residual_add_rms_norm(x_b.get(), d.get(), weight.get(), out_b.get(), tokens, dim, 1e-6f,
+                              stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        EXPECT_TRUE(same_bits(download(x_a, n), download(x_b, n))) << tokens << " x " << dim;
+        EXPECT_TRUE(same_bits(download(out_a, n), download(out_b, n))) << tokens << " x " << dim;
+    }
+}
+
 // ── Scale inplace ───────────────────────────────────────────────────────────
 TEST_F(KernelTest, ScaleInplace) {
     constexpr int N = 8;
@@ -1871,6 +1958,32 @@ TEST_F(KernelTest, PenalizedSemanticSamplingReportsNonFiniteLogits) {
             CUDA_CHECK(cudaMemcpy(&result, token.get(), sizeof(int32_t), cudaMemcpyDeviceToHost));
             if (bad != 0.0f) EXPECT_EQ(result, -1) << "bad=" << bad << " pos=" << pos;
             else EXPECT_GE(result, 0);
+        }
+    }
+}
+
+// The path without a repetition penalty must report an overflow as well. There
+// -inf is allowed: it masks a token.
+TEST_F(KernelTest, SemanticSamplingReportsNonFiniteLogits) {
+    constexpr int kSize = 600;
+    DeviceBuffer<__half> logits(kSize + 1);
+    DeviceBuffer<int32_t> token(1);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float bad : {0.0f, nan, inf, -inf}) {
+        for (const int pos : {0, 37, 255, 256, kSize}) {
+            std::vector<__half> h(kSize + 1, to_half(1.0f));
+            if (bad != 0.0f) h[pos] = to_half(bad);
+            CUDA_CHECK(cudaMemcpy(logits.get(), h.data(), h.size() * sizeof(__half),
+                                  cudaMemcpyHostToDevice));
+            sample_top_k_top_p_semantic_eos_compact(logits.get(), token.get(), 1, 100, kSize,
+                                                    5, 0.8f, 0.9f, 50, 3, stream_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            int32_t result = 0;
+            CUDA_CHECK(cudaMemcpy(&result, token.get(), sizeof(int32_t), cudaMemcpyDeviceToHost));
+            if (bad != 0.0f && bad != -inf)
+                EXPECT_EQ(result, -1) << "bad=" << bad << " pos=" << pos;
+            else EXPECT_GE(result, 0) << "bad=" << bad << " pos=" << pos;
         }
     }
 }

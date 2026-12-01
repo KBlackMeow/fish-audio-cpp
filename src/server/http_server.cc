@@ -1,5 +1,6 @@
 // src/server/http_server.cc
 #include "server/http_server.h"
+#include "server/connection_aware_server.h"
 #include "server/routes.h"
 #include "server/stream_relay.h"
 #include "utils/errors.h"
@@ -58,18 +59,6 @@ double elapsed_ms(const std::chrono::steady_clock::time_point& start) {
 }  // namespace
 
 namespace detail {
-
-void validate_reference_duration(const routes::DecodedAudio& audio) {
-    if (audio.sample_rate <= 0) return;
-    const double seconds = static_cast<double>(audio.samples.size()) / audio.sample_rate;
-    if (seconds <= kMaxReferenceSeconds) return;
-
-    std::ostringstream message;
-    message << std::fixed << std::setprecision(1)
-            << "参考音频过长：当前 " << seconds
-            << " 秒，最大允许 " << kMaxReferenceSeconds << " 秒。请截取后重试。";
-    throw InvalidRequest(message.str());
-}
 
 void validate_generation_params(GenerationParams* p) {
     // Negated comparisons also reject NaN.
@@ -192,9 +181,20 @@ void load_reference_id(CompatibleTTSRequest& out, int sample_rate) {
         throw InvalidRequest("reference_id contains no matching .wav + .lab/.txt pair");
 }
 
+void validate_text_length(const std::string& text, std::size_t max_chars) {
+    std::size_t chars = 0;
+    for (const unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) ++chars;  // not a UTF-8 continuation byte
+    }
+    if (chars > max_chars)
+        throw InvalidRequest("Text is too long: " + std::to_string(chars) +
+                             " characters, at most " + std::to_string(max_chars));
+}
+
 CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
                                           bool msgpack,
-                                          int sample_rate) {
+                                          int sample_rate,
+                                          std::size_t max_text_chars) {
     CompatibleTTSRequest out;
     out.upstream_response = msgpack || body.contains("references") ||
         body.contains("reference_id") || body.contains("streaming") ||
@@ -232,6 +232,7 @@ CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
     out.max_new_tokens = params.max_new_tokens;
 
     if (out.text.empty()) throw InvalidRequest("Missing 'text' field");
+    validate_text_length(out.text, max_text_chars);
     if (out.upstream_response && (out.chunk_length < 100 || out.chunk_length > 1000))
         throw InvalidRequest("chunk_length must be in [100, 1000]");
     if (out.use_memory_cache != "on" && out.use_memory_cache != "off")
@@ -254,6 +255,8 @@ CompatibleTTSRequest parse_compatible_tts(const nlohmann::json& body,
                          body.value("ref_text", std::string()), sample_rate, pcm_rate,
                          body.value("ref_audio_format", std::string("auto")));
     }
+    // Includes transcripts read from references/<id>/.
+    for (const auto& text : out.reference_texts) validate_text_length(text, max_text_chars);
     return out;
 }
 
@@ -312,19 +315,38 @@ struct ReferenceInput {
     double decode_ms = 0.0;
 };
 
-ReferenceInput parse_reference(const nlohmann::json& body, int model_rate) {
+ReferenceInput parse_reference(const nlohmann::json& body, int model_rate,
+                               std::size_t max_text_chars) {
     ReferenceInput ref;
     ref.text = body.value("ref_text", std::string());
     const std::string encoded = body.value("ref_audio", std::string());
     if (body.value("text", std::string()).empty() || ref.text.empty() || encoded.empty())
         throw InvalidRequest(
             "Missing fields: 'text', 'ref_text', and 'ref_audio' (base64 WAV or float32 PCM) are required");
+    detail::validate_text_length(body.value("text", std::string()), max_text_chars);
+    detail::validate_text_length(ref.text, max_text_chars);
     const auto start = std::chrono::steady_clock::now();
     ref.audio = routes::decode_audio_base64(
         encoded, model_rate, body.value("ref_sample_rate", model_rate),
         body.value("ref_audio_format", std::string("auto")), detail::kMaxReferenceSeconds);
     ref.decode_ms = elapsed_ms(start);
     return ref;
+}
+
+// Non-streaming inference stops once nobody is waiting for the result. Must run
+// on the handler thread.
+StreamCallback cancel_on_disconnect() {
+    StreamCallback cb;
+    cb.should_cancel = [] { return !ConnectionAwareServer::client_connected(); };
+    return cb;
+}
+
+// True if the request was cancelled that way: there is nothing to send.
+bool abandoned(const TTSOutput& result, httplib::Response& res) {
+    if (!result.profiling.cancelled) return false;
+    spdlog::info("Client disconnected, inference cancelled");
+    set_error(res, 499, "Client disconnected");
+    return true;
 }
 
 // Legacy JSON response with base64 audio.
@@ -450,7 +472,7 @@ HttpServer::HttpServer(const Config& cfg, InferencePipeline* pipeline)
     : cfg_(cfg), pipeline_(pipeline),
       gate_(cfg.max_pending, std::chrono::seconds(cfg.queue_timeout_seconds))
 {
-    server_ = std::make_unique<httplib::Server>();
+    server_ = std::make_unique<ConnectionAwareServer>();
 }
 
 HttpServer::~HttpServer() {
@@ -521,7 +543,8 @@ bool HttpServer::start() {
             bool msgpack = false;
             auto body = detail::parse_request_body(req, &msgpack);
             detail::CompatibleTTSRequest parsed =
-                detail::parse_compatible_tts(body, msgpack, pipeline_->sample_rate());
+                detail::parse_compatible_tts(body, msgpack, pipeline_->sample_rate(),
+                                             cfg_.max_text_chars);
             std::vector<float> ref_audio;
             std::string ref_text;
             merge_references(parsed, pipeline_->sample_rate(), &ref_audio, &ref_text);
@@ -601,22 +624,23 @@ bool HttpServer::start() {
             TTSOutput result;
             try {
                 if (ref_audio.empty()) {
-                    result = pipeline_->run(parsed.text, parsed.max_new_tokens, parsed.temperature,
-                                            parsed.top_p, parsed.top_k, parsed.seed,
-                                            parsed.repetition_penalty, parsed.chunk_length,
-                                            parsed.history_frames);
+                    result = pipeline_->run_streaming(
+                        parsed.text, parsed.max_new_tokens, parsed.temperature, parsed.top_p,
+                        parsed.top_k, parsed.seed, parsed.repetition_penalty,
+                        cancel_on_disconnect(), parsed.chunk_length, parsed.history_frames);
                 } else {
-                    result = pipeline_->run_with_ref_audio(
+                    result = pipeline_->run_with_ref_audio_streaming(
                         ref_audio.data(), static_cast<int>(ref_audio.size()), ref_text, parsed.text,
                         parsed.max_new_tokens, parsed.temperature, parsed.top_p,
                         parsed.top_k, parsed.seed, parsed.repetition_penalty,
-                        parsed.chunk_length, parsed.history_frames);
+                        parsed.chunk_length, parsed.history_frames, cancel_on_disconnect());
                 }
             } catch (...) {
                 stop_if_unhealthy();
                 throw;
             }
             ticket->release_engine();
+            if (abandoned(result, res)) return;
 
             if (result.audio_samples.empty()) {
                 set_error(res, 500, "Inference produced no audio");
@@ -645,6 +669,7 @@ bool HttpServer::start() {
             auto body = nlohmann::json::parse(req.body);
             const std::string text = body.value("text", std::string());
             if (text.empty()) throw InvalidRequest("Missing 'text' field");
+            detail::validate_text_length(text, cfg_.max_text_chars);
             detail::GenerationParams p = parse_generation_params(body, 120);
             if (std::abs(p.speed - 1.0f) > 1e-4f)
                 throw InvalidRequest("speed is not supported with streaming");
@@ -676,7 +701,8 @@ bool HttpServer::start() {
                 body.value("response_format", body.value("format", std::string("wav")));
             require_json_audio_format(response_format);
             const int seed = body.value("seed", 42);
-            const ReferenceInput ref = parse_reference(body, pipeline_->sample_rate());
+            const ReferenceInput ref = parse_reference(body, pipeline_->sample_rate(),
+                                                       cfg_.max_text_chars);
             const std::string text = body.value("text", std::string());
 
             spdlog::info("TTS with-ref: '{}' ref_text='{}' ref_format={} ref_samples={}",
@@ -687,16 +713,18 @@ bool HttpServer::start() {
             if (!ticket) return;
             TTSOutput result;
             try {
-                result = pipeline_->run_with_ref_audio(
+                result = pipeline_->run_with_ref_audio_streaming(
                     ref.audio.samples.data(),
                     static_cast<int>(ref.audio.samples.size()), ref.text, text,
                     p.max_new_tokens, p.temperature, p.top_p, p.top_k, seed,
-                    p.repetition_penalty, p.chunk_length, p.history_frames);
+                    p.repetition_penalty, p.chunk_length, p.history_frames,
+                    cancel_on_disconnect());
             } catch (...) {
                 stop_if_unhealthy();
                 throw;
             }
             ticket->release_engine();
+            if (abandoned(result, res)) return;
 
             if (result.audio_samples.empty()) {
                 set_error(res, 500, "Inference produced no audio");
@@ -718,7 +746,7 @@ bool HttpServer::start() {
                 throw InvalidRequest("speed is not supported with streaming");
             const int seed = body.value("seed", 42);
             auto ref = std::make_shared<const ReferenceInput>(
-                parse_reference(body, pipeline_->sample_rate()));
+                parse_reference(body, pipeline_->sample_rate(), cfg_.max_text_chars));
             const std::string text = body.value("text", std::string());
 
             spdlog::info("TTS with-ref stream: '{}' ref_text='{}' ref_format={} ref_samples={}",

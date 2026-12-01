@@ -1,6 +1,7 @@
 // src/engine/block_manager.cc
 #include "engine/block_manager.h"
 #include "utils/cuda_utils.h"
+#include "utils/device_memory.h"
 #include <spdlog/spdlog.h>
 #include <algorithm>
 
@@ -65,8 +66,10 @@ bool BlockManager::ensure_capacity(size_t required_blocks) {
     __half* new_k_cache = nullptr;
     __half* new_v_cache = nullptr;
     try {
-        CUDA_CHECK(cudaMallocAsync(&new_k_cache, per_cache, stream_));
-        CUDA_CHECK(cudaMallocAsync(&new_v_cache, per_cache, stream_));
+        CUDA_CHECK(allocate_reclaiming(
+            [&] { return cudaMallocAsync(&new_k_cache, per_cache, stream_); }));
+        CUDA_CHECK(allocate_reclaiming(
+            [&] { return cudaMallocAsync(&new_v_cache, per_cache, stream_); }));
         CUDA_CHECK(cudaMemsetAsync(new_k_cache, 0, per_cache, stream_));
         CUDA_CHECK(cudaMemsetAsync(new_v_cache, 0, per_cache, stream_));
     } catch (...) {

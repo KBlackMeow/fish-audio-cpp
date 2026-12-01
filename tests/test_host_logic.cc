@@ -1,14 +1,16 @@
 // Tests for the CPU-side logic: input validation, audio parsing, sampling,
 // text splitting, request admission, stream relaying and model file checks.
 // None of these touch the GPU:
-//   ./test_fish --gtest_filter='Wav*:Resample*:Validation*:Sampler*:TextSplit*:InferenceGate*:StreamRelay*:ModelFile*:HttpServerCompat*'
+//   ./test_fish --gtest_filter='Wav*:Resample*:Validation*:TextSplit*:InferenceGate*:StreamRelay*:ModelFile*:HttpServerCompat*:ConnectionAware*:LruCache*:DeviceMemory*'
 #include "audio/wav.h"
 #include "engine/text_split.h"
 #include "model/loader.h"
+#include "server/connection_aware_server.h"
 #include "server/http_server.h"
 #include "server/inference_gate.h"
 #include "server/routes.h"
 #include "server/stream_relay.h"
+#include "utils/device_memory.h"
 #include "utils/errors.h"
 #include "utils/lru_cache.h"
 #include <gtest/gtest.h>
@@ -105,6 +107,8 @@ TEST(ValidationTest, PcmReferenceIsResampled) {
 TEST(ValidationTest, LongReferenceIsRejectedBeforeResampling) {
     const std::string wav = valid_wav(1000, 31000);
     EXPECT_THROW(routes::decode_audio_bytes(wav, 44100, 44100, "wav", 30.0), InvalidRequest);
+    EXPECT_NO_THROW(routes::decode_audio_bytes(valid_wav(1000, 30000), 44100, 44100, "wav",
+                                               detail::kMaxReferenceSeconds));
 }
 
 TEST(ValidationTest, GenerationParameterLimits) {
@@ -170,6 +174,92 @@ TEST(TextSplitTest, HardSplitsOnCodePointBoundaries) {
     ASSERT_EQ(chunks.size(), 3u);
     EXPECT_EQ(chunks[0].size(), 30u);
     EXPECT_EQ(chunks[2].size(), 15u);
+}
+
+TEST(TextSplitTest, OversizedSentencesAreCutBetweenWords) {
+    const auto words = split_text_chunks("alpha bravo charlie delta echo foxtrot", 16);
+    EXPECT_EQ(words, (std::vector<std::string>{"alpha bravo", "charlie delta", "echo foxtrot"}));
+    // Clause punctuation counts as well; U+FF0C is the full-width comma.
+    const std::string left = "\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89\xE5\x9B\x9B\xEF\xBC\x8C";
+    const std::string right = "\xE4\xBA\x94\xE5\x85\xAD\xE4\xB8\x83\xE5\x85\xAB";
+    EXPECT_EQ(split_text_chunks(left + right, 7), (std::vector<std::string>{left, right}));
+    // A break that would leave less than half a segment is not worth taking.
+    EXPECT_EQ(split_text_chunks("a bcdefghijklmnop", 10),
+              (std::vector<std::string>{"a bcdefghi", "jklmnop"}));
+}
+
+TEST(TextSplitTest, LongUnpunctuatedTextSplitsInLinearTime) {
+    const std::string text(1000000, 'a');
+    const auto start = std::chrono::steady_clock::now();
+    const auto chunks = split_text_chunks(text, 100);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_EQ(chunks.size(), 10000u);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));  // quadratic: > 1 s
+}
+
+TEST(ValidationTest, TextLengthIsLimitedInCharacters) {
+    std::string cjk;
+    for (int i = 0; i < 10; ++i) cjk += "\xE5\xA5\xBD";  // 30 bytes
+    EXPECT_NO_THROW(detail::validate_text_length(cjk, 10));
+    EXPECT_THROW(detail::validate_text_length(cjk + "a", 10), InvalidRequest);
+}
+
+TEST(ValidationTest, CompatibleRequestRejectsOverlongText) {
+    const std::string long_text(detail::kDefaultMaxTextChars + 1, 'a');
+    EXPECT_THROW(detail::parse_compatible_tts(
+        nlohmann::json{{"text", long_text}}, false, 44100), InvalidRequest);
+    EXPECT_NO_THROW(detail::parse_compatible_tts(
+        nlohmann::json{{"text", long_text}}, false, 44100, long_text.size()));
+    const nlohmann::json refs = {{{"audio", nlohmann::json::binary(
+        std::vector<std::uint8_t>(16, 0))}, {"text", long_text}}};
+    EXPECT_THROW(detail::parse_compatible_tts(
+        nlohmann::json{{"text", "hi"}, {"references", refs}}, true, 44100), InvalidRequest);
+}
+
+// Serves one request whose handler waits up to `wait` for the client to leave,
+// while the client gives up after `patience`.
+bool handler_sees_disconnect(std::chrono::milliseconds patience,
+                             std::chrono::milliseconds wait) {
+    ConnectionAwareServer server;
+    std::atomic<bool> connected_at_start{false};
+    std::atomic<bool> disconnected{false};
+    std::atomic<bool> handled{false};
+    server.Post("/wait", [&](const httplib::Request&, httplib::Response& res) {
+        connected_at_start = ConnectionAwareServer::client_connected();
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!ConnectionAwareServer::client_connected()) {
+                disconnected = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        res.set_content("ok", "text/plain");
+        handled = true;
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    std::thread serving([&] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(patience);
+        client.Post("/wait", "body", "text/plain");
+    }
+    while (!handled) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    server.stop();
+    serving.join();
+    EXPECT_TRUE(connected_at_start);
+    return disconnected;
+}
+
+TEST(ConnectionAwareServerTest, HandlerSeesTheClientLeaving) {
+    using std::chrono::milliseconds;
+    EXPECT_TRUE(handler_sees_disconnect(milliseconds(100), milliseconds(3000)));
+}
+
+TEST(ConnectionAwareServerTest, WaitingClientCountsAsConnected) {
+    using std::chrono::milliseconds;
+    EXPECT_FALSE(handler_sees_disconnect(milliseconds(3000), milliseconds(200)));
 }
 
 TEST(InferenceGateTest, QueueLimitAndTimeoutReject) {
@@ -326,6 +416,57 @@ TEST(LruCacheTest, DoesNotStoreEntriesLargerThanTheBudget) {
     LruCache<int, int> disabled(0);
     disabled.put(1, 1);
     EXPECT_EQ(disabled.get(1), nullptr);
+}
+
+TEST(LruCacheTest, ClearReportsWhetherAnythingWasReleased) {
+    LruCache<int, int> cache(10);
+    EXPECT_FALSE(cache.clear());
+    cache.put(1, 10, 4);
+    EXPECT_TRUE(cache.clear());
+    EXPECT_EQ(cache.get(1), nullptr);
+    EXPECT_EQ(cache.total_cost(), 0u);
+    cache.put(2, 20, 10);  // the whole budget is available again
+    EXPECT_NE(cache.get(2), nullptr);
+}
+
+// An allocator that reports out of memory until something has been released.
+struct FakeDevice {
+    bool full = true;
+    int attempts = 0;
+    cudaError_t allocate() {
+        ++attempts;
+        return full ? cudaErrorMemoryAllocation : cudaSuccess;
+    }
+};
+
+TEST(DeviceMemoryTest, ReclaimsCachedMemoryAndRetriesOnce) {
+    FakeDevice device;
+    int owner = 0;
+    add_memory_reclaimer(&owner, [&] {
+        const bool freed = device.full;
+        device.full = false;
+        return freed;
+    });
+    EXPECT_EQ(allocate_reclaiming([&] { return device.allocate(); }), cudaSuccess);
+    EXPECT_EQ(device.attempts, 2);
+
+    // Nothing left to release: the error is passed on without another attempt.
+    device = {};
+    add_memory_reclaimer(&owner, [] { return false; });
+    EXPECT_EQ(allocate_reclaiming([&] { return device.allocate(); }), cudaErrorMemoryAllocation);
+    EXPECT_EQ(device.attempts, 1);
+
+    remove_memory_reclaimer(&owner);
+    EXPECT_FALSE(reclaim_device_memory());
+}
+
+TEST(DeviceMemoryTest, OtherResultsDoNotReclaim) {
+    int owner = 0, calls = 0;
+    add_memory_reclaimer(&owner, [&] { ++calls; return true; });
+    EXPECT_EQ(allocate_reclaiming([] { return cudaSuccess; }), cudaSuccess);
+    EXPECT_EQ(allocate_reclaiming([] { return cudaErrorInvalidValue; }), cudaErrorInvalidValue);
+    EXPECT_EQ(calls, 0);
+    remove_memory_reclaimer(&owner);
 }
 
 }  // namespace

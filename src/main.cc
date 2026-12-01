@@ -281,8 +281,11 @@ static int run_main(int argc, char* argv[]) {
          cxxopts::value<std::string>()->default_value("checkpoints/s2-pro"))
         ("t,text",         "Text to synthesize",
          cxxopts::value<std::string>()->default_value("你好"))
-        ("max-tokens",     "Max new codebook frames",
+        ("max-tokens",     "Max new codebook frames (per text segment)",
          cxxopts::value<int>()->default_value("512"))
+        ("chunk-length",   "Split --text without a reference into segments of at most this "
+                           "many characters (0: do not split)",
+         cxxopts::value<int>()->default_value("200"))
         ("temperature",    "Sampling temperature",
          cxxopts::value<float>()->default_value("0.7"))
         ("top-p",          "Top-p nucleus sampling",
@@ -318,6 +321,8 @@ static int run_main(int argc, char* argv[]) {
          cxxopts::value<std::string>()->default_value(""))
         ("max-pending",     "Server requests admitted at once before returning 503",
          cxxopts::value<int>()->default_value("8"))
+        ("max-text-chars",  "Server limit on text length, in characters",
+         cxxopts::value<int>()->default_value("5000"))
         ("port",            "Server port",
          cxxopts::value<int>()->default_value("8080"))
         ("h,help",         "Print usage")
@@ -330,6 +335,7 @@ static int run_main(int argc, char* argv[]) {
     const std::string model_dir   = args["model-dir"].as<std::string>();
     const std::string text        = args["text"].as<std::string>();
     const int         max_tokens  = args["max-tokens"].as<int>();
+    const int         chunk_length = args["chunk-length"].as<int>();
     const float       temperature = args["temperature"].as<float>();
     const float       top_p       = args["top-p"].as<float>();
     const int         top_k       = args["top-k"].as<int>();
@@ -353,10 +359,15 @@ static int run_main(int argc, char* argv[]) {
     }
     const std::string cors_origin = args["cors-origin"].as<std::string>();
     const int         max_pending = args["max-pending"].as<int>();
+    const int         max_text_chars = args["max-text-chars"].as<int>();
     if (max_tokens <= 0)
         throw std::runtime_error("--max-tokens must be positive");
+    if (chunk_length < 0 || chunk_length > fish::detail::kMaxChunkLength)
+        throw std::runtime_error("--chunk-length must be in [0, 1000]");
     if (max_pending <= 0 || max_pending > 256)
         throw std::runtime_error("--max-pending must be in [1, 256]");
+    if (max_text_chars <= 0)
+        throw std::runtime_error("--max-text-chars must be positive");
 
     spdlog::info("=== Fish Audio S2 Pro TTS ===");
     spdlog::info("  model-dir : {}", model_dir);
@@ -602,6 +613,7 @@ static int run_main(int argc, char* argv[]) {
         srv_cfg.api_key = api_key;
         srv_cfg.cors_origin = cors_origin;
         srv_cfg.max_pending = max_pending;
+        srv_cfg.max_text_chars = static_cast<std::size_t>(max_text_chars);
         const bool loopback = server_host == "127.0.0.1" || server_host == "localhost" ||
                               server_host == "::1";
         if (!loopback && api_key.empty())
@@ -626,7 +638,8 @@ static int run_main(int argc, char* argv[]) {
             spdlog::info("Using pre-built prompt file: {}", prompt_file);
             result = pipeline.run_with_prompt_file(prompt_file, max_tokens, temperature, top_p, top_k, seed);
         } else {
-            result = pipeline.run(text, max_tokens, temperature, top_p, top_k, seed);
+            result = pipeline.run(text, max_tokens, temperature, top_p, top_k, seed,
+                                  1.1f, chunk_length);
         }
 
         if (result.audio_samples.empty()) {

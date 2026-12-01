@@ -178,6 +178,12 @@ TEST(PrefixCacheTest, SecondRequestReusesTheReferencePrefix) {
         EXPECT_EQ(run(voice, "A different sentence.").profiling.prefix_cached_tokens, cached);
         EXPECT_EQ(run(other_voice, "Hello there.").profiling.prefix_cached_tokens, 0);
         EXPECT_EQ(run(voice, "Hello again.").profiling.prefix_cached_tokens, cached);
+        // An allocation that fails for lack of memory empties the cache.
+        EXPECT_THROW(DeviceBuffer<char>(std::size_t(1) << 42), std::runtime_error);
+        cudaGetLastError();
+        const auto rebuilt = run(voice, "Hello there, nice to meet you.");
+        EXPECT_EQ(rebuilt.profiling.prefix_cached_tokens, 0);
+        EXPECT_EQ(rebuilt.generated_codes, cold.generated_codes);
     }
     CUDNN_CHECK(cudnnDestroy(cudnn));
     CUBLAS_CHECK(cublasDestroy(cublas));

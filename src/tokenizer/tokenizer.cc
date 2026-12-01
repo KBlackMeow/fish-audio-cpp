@@ -1,10 +1,13 @@
 // src/tokenizer/tokenizer.cc
 // Native tokenizer implementations for C++ inference.
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/unicode.h"
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
 #include <sentencepiece_processor.h>
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <cstdint>
 #include <fstream>
 #include <stdexcept>
@@ -12,6 +15,7 @@
 #include <filesystem>
 #include <vector>
 #include <string>
+#include <string_view>
 
 namespace fish {
 
@@ -20,7 +24,8 @@ struct Tokenizer::Impl {
     sentencepiece::SentencePieceProcessor sp;
     std::unordered_map<std::string, int> vocab;
     std::unordered_map<std::string, int> special_vocab;
-    std::vector<std::string> special_tokens;
+    std::vector<std::size_t> special_lengths;  // distinct, longest first
+    std::array<bool, 256> special_first_byte{};
     std::unordered_map<std::string, int> merge_ranks;
     std::array<std::string, 256> byte_encoder;
     std::unordered_map<std::string, std::vector<int>> bpe_cache;
@@ -29,26 +34,6 @@ struct Tokenizer::Impl {
 namespace {
 
 constexpr std::size_t kMaxBpeCacheEntries = 100000;
-
-std::string utf8_encode(uint32_t cp) {
-    std::string out;
-    if (cp <= 0x7F) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return out;
-}
 
 std::array<std::string, 256> build_byte_encoder() {
     std::vector<int> bs;
@@ -68,169 +53,67 @@ std::array<std::string, 256> build_byte_encoder() {
 
     std::array<std::string, 256> out{};
     for (size_t i = 0; i < bs.size(); ++i)
-        out[static_cast<uint8_t>(bs[i])] = utf8_encode(static_cast<uint32_t>(cs[i]));
+        out[static_cast<uint8_t>(bs[i])] =
+            unicode::encode_utf8(std::u32string(1, static_cast<char32_t>(cs[i])));
     return out;
 }
 
-uint32_t next_codepoint(const std::string& s, size_t i, size_t* next) {
-    const auto c = static_cast<unsigned char>(s[i]);
-    if (c < 0x80) {
-        *next = i + 1;
-        return c;
-    }
-    if ((c >> 5) == 0x6 && i + 1 < s.size()) {
-        *next = i + 2;
-        return ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
-    }
-    if ((c >> 4) == 0xE && i + 2 < s.size()) {
-        *next = i + 3;
-        return ((c & 0x0F) << 12) |
-               ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
-               (static_cast<unsigned char>(s[i + 2]) & 0x3F);
-    }
-    if ((c >> 3) == 0x1E && i + 3 < s.size()) {
-        *next = i + 4;
-        return ((c & 0x07) << 18) |
-               ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
-               ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
-               (static_cast<unsigned char>(s[i + 3]) & 0x3F);
-    }
-    *next = i + 1;
-    return c;
+bool is_newline(char32_t c) { return c == U'\n' || c == U'\r'; }
+
+// [^\s\p{L}\p{N}]
+bool is_symbol(char32_t c) {
+    return !unicode::is_white_space(c) && !unicode::is_letter(c) && !unicode::is_number(c);
 }
 
-bool is_space_cp(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' ||
-           cp == 0x0B || cp == 0x0C;
+// Length of 's 't 're 've 'm 'll or 'd (any case) at text[i], or 0.
+std::size_t contraction_at(std::u32string_view text, std::size_t i) {
+    if (text[i] != U'\'' || i + 1 >= text.size()) return 0;
+    auto fold = [&](std::size_t at) -> char32_t {
+        if (at >= text.size()) return 0;
+        const char32_t c = text[at];
+        if (c >= U'A' && c <= U'Z') return c + 32;
+        return c == 0x17F ? U's' : c;  // long s folds to s
+    };
+    const char32_t a = fold(i + 1), b = fold(i + 2);
+    if (a == U's' || a == U't' || a == U'm' || a == U'd') return 2;
+    if ((a == U'r' && b == U'e') || (a == U'v' && b == U'e') || (a == U'l' && b == U'l'))
+        return 3;
+    return 0;
 }
 
-bool is_newline_cp(uint32_t cp) {
-    return cp == '\n' || cp == '\r';
-}
-
-bool is_digit_cp(uint32_t cp) {
-    return cp >= '0' && cp <= '9';
-}
-
-bool is_letter_cp(uint32_t cp) {
-    return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp >= 0x80;
-}
-
-bool is_letter_or_num_cp(uint32_t cp) {
-    return is_letter_cp(cp) || is_digit_cp(cp);
-}
-
-bool starts_with_at(const std::string& s, size_t pos, const std::string& needle) {
-    return pos + needle.size() <= s.size() &&
-           s.compare(pos, needle.size(), needle) == 0;
-}
-
-std::vector<std::string> split_bytelevel_pretokens(const std::string& text) {
-    std::vector<std::string> out;
-    size_t i = 0;
-    while (i < text.size()) {
-        size_t n = i;
-        uint32_t cp = next_codepoint(text, i, &n);
-
-        if (cp == '\'' && n < text.size()) {
-            static const std::vector<std::string> suffixes =
-                {"s", "t", "re", "ve", "m", "ll", "d",
-                 "S", "T", "RE", "VE", "M", "LL", "D"};
-            bool matched = false;
-            for (const auto& suf : suffixes) {
-                if (starts_with_at(text, n, suf)) {
-                    out.push_back(text.substr(i, 1 + suf.size()));
-                    i = n + suf.size();
-                    matched = true;
-                    break;
-                }
+// The split of the pre-tokenizer in tokenizer.json; alternatives in order:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N} |
+//    ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::u32string_view> split_bytelevel_pretokens(std::u32string_view text) {
+    std::vector<std::u32string_view> out;
+    const std::size_t n = text.size();
+    for (std::size_t i = 0; i < n;) {
+        const char32_t c = text[i];
+        std::size_t end = i;
+        if (const std::size_t length = contraction_at(text, i)) {
+            end = i + length;
+        } else if (unicode::is_letter(c) ||
+                   (i + 1 < n && unicode::is_letter(text[i + 1]) && !is_newline(c) &&
+                    !unicode::is_number(c))) {
+            end = i + 1;
+            while (end < n && unicode::is_letter(text[end])) ++end;
+        } else if (unicode::is_number(c)) {
+            end = i + 1;
+        } else if (is_symbol(c) || (c == U' ' && i + 1 < n && is_symbol(text[i + 1]))) {
+            end = i + 1;
+            while (end < n && is_symbol(text[end])) ++end;
+            while (end < n && is_newline(text[end])) ++end;
+        } else {  // white space
+            std::size_t after_newline = 0;
+            while (end < n && unicode::is_white_space(text[end])) {
+                if (is_newline(text[end])) after_newline = end + 1;
+                ++end;
             }
-            if (matched) continue;
+            if (after_newline) end = after_newline;
+            else if (end < n && end - i > 1) --end;  // leave one for the next token
         }
-
-        if (is_space_cp(cp)) {
-            size_t j = i;
-            bool has_newline = false;
-            while (j < text.size()) {
-                size_t nn = j;
-                uint32_t cc = next_codepoint(text, j, &nn);
-                if (!is_space_cp(cc)) break;
-                has_newline = has_newline || is_newline_cp(cc);
-                j = nn;
-            }
-            if (!has_newline && j < text.size()) {
-                size_t after = j;
-                uint32_t next_cp = next_codepoint(text, j, &after);
-                if (is_letter_cp(next_cp)) {
-                    size_t k = after;
-                    while (k < text.size()) {
-                        size_t kk = k;
-                        uint32_t c2 = next_codepoint(text, k, &kk);
-                        if (!is_letter_cp(c2)) break;
-                        k = kk;
-                    }
-                    out.push_back(text.substr(i, k - i));
-                    i = k;
-                    continue;
-                }
-                if (!is_space_cp(next_cp) && !is_letter_or_num_cp(next_cp)) {
-                    size_t k = after;
-                    while (k < text.size()) {
-                        size_t kk = k;
-                        uint32_t c2 = next_codepoint(text, k, &kk);
-                        if (is_space_cp(c2) || is_letter_or_num_cp(c2)) break;
-                        k = kk;
-                    }
-                    while (k < text.size()) {
-                        size_t kk = k;
-                        uint32_t c2 = next_codepoint(text, k, &kk);
-                        if (!is_newline_cp(c2)) break;
-                        k = kk;
-                    }
-                    out.push_back(text.substr(i, k - i));
-                    i = k;
-                    continue;
-                }
-            }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        if (is_letter_cp(cp)) {
-            size_t j = n;
-            while (j < text.size()) {
-                size_t nn = j;
-                uint32_t cc = next_codepoint(text, j, &nn);
-                if (!is_letter_cp(cc)) break;
-                j = nn;
-            }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-
-        if (is_digit_cp(cp)) {
-            out.push_back(text.substr(i, n - i));
-            i = n;
-            continue;
-        }
-
-        size_t j = n;
-        while (j < text.size()) {
-            size_t nn = j;
-            uint32_t cc = next_codepoint(text, j, &nn);
-            if (is_space_cp(cc) || is_letter_or_num_cp(cc)) break;
-            j = nn;
-        }
-        while (j < text.size()) {
-            size_t nn = j;
-            uint32_t cc = next_codepoint(text, j, &nn);
-            if (!is_newline_cp(cc)) break;
-            j = nn;
-        }
-        out.push_back(text.substr(i, j - i));
-        i = j;
+        out.push_back(text.substr(i, end - i));
+        i = end;
     }
     return out;
 }
@@ -287,15 +170,15 @@ bool Tokenizer::load(const std::string& model_path) {
                     int id = tok.value("id", -1);
                     if (!content.empty() && id >= 0) {
                         sp_impl_->special_vocab[content] = id;
-                        sp_impl_->special_tokens.push_back(content);
+                        sp_impl_->special_lengths.push_back(content.size());
+                        sp_impl_->special_first_byte[static_cast<uint8_t>(content[0])] = true;
                     }
                 }
             }
 
-            std::sort(sp_impl_->special_tokens.begin(), sp_impl_->special_tokens.end(),
-                      [](const std::string& a, const std::string& b) {
-                          return a.size() > b.size();
-                      });
+            auto& lengths = sp_impl_->special_lengths;
+            std::sort(lengths.rbegin(), lengths.rend());
+            lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
 
             const auto& merges = j["model"]["merges"];
             int rank = 0;
@@ -370,28 +253,13 @@ std::vector<int> Tokenizer::encode_native(const std::string& text) const {
 
     if (use_byte_bpe_) {
         std::vector<int> ids;
-        size_t i = 0;
-        while (i < text.size()) {
-            bool special_matched = false;
-            for (const auto& special : sp_impl_->special_tokens) {
-                if (starts_with_at(text, i, special)) {
-                    ids.push_back(sp_impl_->special_vocab.at(special));
-                    i += special.size();
-                    special_matched = true;
-                    break;
-                }
-            }
-            if (special_matched) continue;
-
-            size_t next_special = text.size();
-            for (const auto& special : sp_impl_->special_tokens) {
-                size_t pos = text.find(special, i);
-                if (pos != std::string::npos)
-                    next_special = std::min(next_special, pos);
-            }
-
-            std::string segment = text.substr(i, next_special - i);
-            for (const auto& pretoken : split_bytelevel_pretokens(segment)) {
+        // Text between added tokens: NFC, pre-tokenize, then BPE on the bytes.
+        auto encode_segment = [&](std::size_t begin, std::size_t end) {
+            if (begin == end) return;
+            const std::u32string normalized = unicode::nfc(
+                unicode::decode_utf8(std::string_view(text).substr(begin, end - begin)));
+            for (const auto piece : split_bytelevel_pretokens(normalized)) {
+                const std::string pretoken = unicode::encode_utf8(piece);
                 std::string byte_token;
                 for (unsigned char b : pretoken)
                     byte_token += sp_impl_->byte_encoder[b];
@@ -435,9 +303,27 @@ std::vector<int> Tokenizer::encode_native(const std::string& text) const {
                 sp_impl_->bpe_cache.emplace(byte_token, cached_ids);
                 ids.insert(ids.end(), cached_ids.begin(), cached_ids.end());
             }
+        };
 
-            i = next_special;
+        // Added tokens are matched in the raw text, longest first.
+        std::size_t segment = 0;
+        for (std::size_t i = 0; i < text.size();) {
+            std::size_t matched = 0;
+            if (sp_impl_->special_first_byte[static_cast<uint8_t>(text[i])]) {
+                for (const std::size_t length : sp_impl_->special_lengths) {
+                    if (i + length > text.size()) continue;
+                    const auto it = sp_impl_->special_vocab.find(text.substr(i, length));
+                    if (it == sp_impl_->special_vocab.end()) continue;
+                    encode_segment(segment, i);
+                    ids.push_back(it->second);
+                    matched = length;
+                    break;
+                }
+            }
+            i += matched ? matched : 1;
+            if (matched) segment = i;
         }
+        encode_segment(segment, text.size());
 
         spdlog::info("  Tokenized {} chars → {} tokens (native BPE)",
                      text.size(), ids.size());

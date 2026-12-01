@@ -174,24 +174,26 @@ void append_code_frames(
 // loop is still running.
 class IncrementalAudioStreamer {
 public:
+    // shared_state: decoder state carried across the text segments of a request,
+    // or null to start a stream of its own.
     // fast_start: send smaller first chunks so that playback can begin sooner.
     IncrementalAudioStreamer(DACEngine* dac, int num_codebooks, TTSProfiling* profiling,
-                             bool fast_start = false)
+                             DacStreamState* shared_state, bool fast_start = false)
         : dac_(dac), num_codebooks_(num_codebooks), profiling_(profiling),
-          fast_start_(fast_start) {
+          shared_state_(shared_state), fast_start_(fast_start) {
         samples_per_frame_ = dac_->config().hop_length() * 4;
     }
 
     IncrementalAudioStreamer(const IncrementalAudioStreamer&) = delete;
     IncrementalAudioStreamer& operator=(const IncrementalAudioStreamer&) = delete;
 
-    // Decode all code frames in one shot.
+    // Decode all code frames of the segment in one call.
     std::vector<float> decode_full(const std::vector<int32_t>& codes_flat) {
         std::vector<float> audio;
         const int code_len = num_codebooks_ > 0
             ? static_cast<int>(codes_flat.size() / static_cast<std::size_t>(num_codebooks_))
             : 0;
-        if (code_len > 0) decode(codes_flat.data(), code_len, nullptr, audio);
+        if (code_len > 0) decode(codes_flat.data(), code_len, audio);
         return audio;
     }
 
@@ -217,14 +219,6 @@ public:
 
     std::vector<float> take_audio() { return std::move(streamed_audio_); }
 
-    // Seed with tail VQ codes (codebook-major) from the previous chunk, so that
-    // the decoder does not start cold. Their audio is never sent.
-    void seed_history(const std::vector<int32_t>& history_codes_cb_major, int history_frames) {
-        if (history_frames <= 0) return;
-        history_codes_ = history_codes_cb_major;
-        history_frames_ = history_frames;
-    }
-
 private:
     void emit_ready(
         bool flush,
@@ -237,11 +231,6 @@ private:
                 emitted_frames_, emitted_frames_ + available, chunks_, fast_start_, flush);
             if (!frames) return;
 
-            if (history_frames_ > 0) {
-                std::vector<float> unused;
-                decode(history_codes_.data(), history_frames_, &dac_state_, unused);
-                history_frames_ = 0;
-            }
             std::vector<int32_t> codes(static_cast<std::size_t>(num_codebooks_) * *frames);
             for (int cb = 0; cb < num_codebooks_; ++cb) {
                 for (int t = 0; t < *frames; ++t) {
@@ -250,7 +239,7 @@ private:
                 }
             }
             std::vector<float> audio;
-            decode(codes.data(), *frames, &dac_state_, audio);
+            decode(codes.data(), *frames, audio);
             pending_codes_.erase(
                 pending_codes_.begin(),
                 pending_codes_.begin() + static_cast<std::size_t>(*frames) * num_codebooks_);
@@ -268,9 +257,8 @@ private:
         }
     }
 
-    // codes: [num_codebooks, frames]. With a state, the frames continue a stream.
-    void decode(const int32_t* codes, int frames, DacStreamState* state,
-                std::vector<float>& audio) {
+    // codes: [num_codebooks, frames], the next frames of the stream.
+    void decode(const int32_t* codes, int frames, std::vector<float>& audio) {
         const int max_out = frames * samples_per_frame_;
         int audio_len = 0;
 
@@ -283,12 +271,8 @@ private:
                               cudaMemcpyHostToDevice));
 
         const auto dac_start = Clock::now();
-        if (state) {
-            dac_->decode_stream(*state, d_codes_.get(), frames, d_audio_.get(), &audio_len,
-                                max_out);
-        } else {
-            dac_->decode(d_codes_.get(), 1, frames, d_audio_.get(), &audio_len, max_out);
-        }
+        dac_->decode_stream(shared_state_ ? *shared_state_ : own_state_, d_codes_.get(), frames,
+                            d_audio_.get(), &audio_len, max_out);
         if (profiling_) profiling_->dac_decode_ms += elapsed_ms(dac_start);
 
         const auto copy_start = Clock::now();
@@ -301,13 +285,12 @@ private:
     DACEngine* dac_;
     int num_codebooks_;
     TTSProfiling* profiling_;
+    DacStreamState* shared_state_;
     bool fast_start_;
     int samples_per_frame_ = 0;
-    int emitted_frames_ = 0;  // frames of this request sent to the client
+    int emitted_frames_ = 0;  // frames of this segment sent to the client
     int chunks_ = 0;
-    DacStreamState dac_state_;
-    std::vector<int32_t> history_codes_;  // codebook-major, decoded before the first chunk
-    int history_frames_ = 0;
+    DacStreamState own_state_;  // without a shared state
     DeviceBuffer<int32_t> d_codes_;
     DeviceBuffer<float> d_audio_;
     std::vector<int32_t> pending_codes_;  // frame-major, not yet decoded
@@ -345,11 +328,18 @@ InferencePipeline::InferencePipeline(
         prefix_cache_bytes(),
         static_cast<std::size_t>(cfg.n_layer) * cfg.n_local_heads *
             block_mgr_->config().block_size * cfg.head_dim);
+    // The cache is the memory that can be given up when an allocation fails.
+    add_memory_reclaimer(this, [this] {
+        if (!prefix_cache_->clear()) return false;
+        spdlog::warn("Out of GPU memory: cleared the reference prefix cache");
+        return true;
+    });
     // All GPU operations use dual_ar_->stream() — no separate pipeline stream.
     spdlog::info("InferencePipeline: using unified CUDA stream");
 }
 
 InferencePipeline::~InferencePipeline() {
+    remove_memory_reclaimer(this);
     // No separate stream to destroy — DualAR owns the stream.
 }
 
@@ -500,8 +490,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     int seed,
     float repetition_penalty,
     StreamCallback callback,
-    const std::vector<int32_t>* dac_seed_codes,
-    int dac_seed_frames,
+    DacStreamState* dac_state,
     bool fast_audio_start,
     int reusable_prefix_len
 ) {
@@ -620,10 +609,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
     std::vector<int32_t> generated;
     bool cancelled = false;
     IncrementalAudioStreamer audio_streamer(dac_.get(), num_codebooks, &profiling,
-                                            fast_audio_start);
-    if (dac_seed_codes && dac_seed_frames > 0) {
-        audio_streamer.seed_history(*dac_seed_codes, dac_seed_frames);
-    }
+                                            dac_state, fast_audio_start);
     // A frame is [semantic token, codebook 0 .. num_codebooks-1]. Two buffers
     // alternate between "being decoded" and "being sampled".
     const int frame_size = num_codebooks + 1;
@@ -809,8 +795,7 @@ TTSOutput InferencePipeline::run_with_prompt_tensor(
         full_audio = audio_streamer.take_audio();
     } else if (callback.on_audio_chunk) {
         full_audio = audio_streamer.take_audio();
-    } else {
-        // Preserve maximum-context decoding quality for non-streaming requests.
+    } else if (!cancelled) {
         full_audio = audio_streamer.decode_full(codes_flat);
     }
 
@@ -868,6 +853,9 @@ TTSOutput InferencePipeline::run_chunked_streaming(
     int prev_chunk_frames = 0;
     std::string prev_chunk_text;
     int aggregate_code_frames = 0;
+    // The decoder continues from segment to segment, so that the audio has no
+    // seam where the text was split.
+    DacStreamState dac_state;
 
     for (std::size_t chunk_idx = 0; chunk_idx < text_chunks.size(); ++chunk_idx) {
         if (callback.should_cancel && callback.should_cancel()) {
@@ -892,17 +880,6 @@ TTSOutput InferencePipeline::run_chunked_streaming(
             input, num_codebooks, &prompt_len, &reference_len);
         aggregate.profiling.prompt_build_ms += elapsed_ms(prompt_build_start);
 
-        // Give the DAC decoder the same tail codes used to condition the AR
-        // prompt as real left context, so the first new frames of this chunk
-        // don't decode "cold" and create a click/buzz at the chunk boundary.
-        std::vector<int32_t> dac_seed_codes;
-        int dac_seed_frames = 0;
-        if (!prev_chunk_codes.empty() && req.history_frames > 0) {
-            dac_seed_frames = std::min(prev_chunk_frames, req.history_frames);
-            dac_seed_codes = tail_code_frames(
-                prev_chunk_codes, num_codebooks, prev_chunk_frames, req.history_frames);
-        }
-
         TTSOutput chunk_result = run_with_prompt_tensor(
             prompt,
             num_codebooks,
@@ -916,8 +893,7 @@ TTSOutput InferencePipeline::run_chunked_streaming(
                              static_cast<uint32_t>(chunk_idx) * 9973u),
             req.repetition_penalty,
             callback,
-            dac_seed_frames > 0 ? &dac_seed_codes : nullptr,
-            dac_seed_frames,
+            &dac_state,
             // Only until the client has received its first audio.
             aggregate.profiling.streamed_audio_chunks == 0,
             reference_len);
@@ -1028,7 +1004,9 @@ std::vector<int32_t> InferencePipeline::build_chunk_prompt_tensor(
     const int sem_begin = dual_ar_->config().semantic_begin_id;
     std::vector<std::vector<int32_t>> rows(cb_dim);
 
-    const bool has_history = input.prev_chunk_codes && input.prev_chunk_frames > 0;
+    // history_frames == 0: each segment is generated on its own.
+    const bool has_history = input.prev_chunk_codes && input.prev_chunk_frames > 0 &&
+                             input.history_frames > 0;
     auto append_history = [&] {
         if (!has_history) return;
         // Preserve the upstream Conversation ordering: the previous text is a
@@ -1039,9 +1017,7 @@ std::vector<int32_t> InferencePipeline::build_chunk_prompt_tensor(
             "<|im_end|>\n<|im_start|>assistant\n<|voice|>"));
         std::vector<int32_t> history_codes = tail_code_frames(
             *input.prev_chunk_codes, num_codebooks, input.prev_chunk_frames, input.history_frames);
-        const int history_len = input.history_frames > 0
-            ? std::min(input.prev_chunk_frames, input.history_frames)
-            : input.prev_chunk_frames;
+        const int history_len = std::min(input.prev_chunk_frames, input.history_frames);
         append_code_segment(rows, history_codes, num_codebooks, history_len, sem_begin);
         append_text_segment(rows, tokenizer_->encode_raw("<|im_end|>\n"));
     };

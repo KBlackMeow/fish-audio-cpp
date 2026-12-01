@@ -1,5 +1,6 @@
 // src/engine/text_split.cc
 #include "engine/text_split.h"
+#include <algorithm>
 #include <cctype>
 #include <string_view>
 
@@ -31,6 +32,24 @@ bool is_utf8_punctuation_at(std::string_view text, std::size_t pos, std::size_t*
         }
     }
     return false;
+}
+
+// Bytes to take from a sentence that has to be cut within `limit` bytes: up to
+// the last space or full-width clause mark, else exactly `limit`.
+std::size_t cut_point(std::string_view text, std::size_t limit) {
+    if (limit >= text.size() || text[limit] == ' ') return limit;
+    // Ideographic space, ideographic comma, full-width , ; :
+    static const char* kBreaks[] = {
+        " ", "\t", "\xE3\x80\x80", "\xE3\x80\x81",
+        "\xEF\xBC\x8C", "\xEF\xBC\x9B", "\xEF\xBC\x9A"
+    };
+    std::size_t best = 0;
+    for (const char* mark : kBreaks) {
+        const std::size_t at = text.substr(0, limit).rfind(mark);
+        if (at != std::string_view::npos)
+            best = std::max(best, at + std::char_traits<char>::length(mark));
+    }
+    return best ? best : limit;
 }
 
 std::vector<std::string> split_text_units(const std::string& text) {
@@ -126,8 +145,9 @@ std::vector<std::string> split_text_chunks(const std::string& text, int chunk_le
     std::size_t current_chars = 0;
     for (const std::string& unit : units) {
         std::string_view remaining(unit);
+        // Counted once per unit: recounting per piece is quadratic.
+        std::size_t remaining_chars = codepoint_count(remaining);
         while (!remaining.empty()) {
-            const std::size_t remaining_chars = codepoint_count(remaining);
             const std::size_t capacity = target - current_chars;
             if (remaining_chars <= capacity) {
                 current.append(remaining.data(), remaining.size());
@@ -141,9 +161,16 @@ std::vector<std::string> split_text_chunks(const std::string& text, int chunk_le
                 current_chars = 0;
                 continue;
             }
-            const std::size_t bytes = prefix_bytes_for_codepoints(remaining, target);
+            const std::size_t limit = prefix_bytes_for_codepoints(remaining, target);
+            std::size_t bytes = cut_point(remaining, limit);
+            std::size_t taken = codepoint_count(remaining.substr(0, bytes));
+            if (taken < target / 2) {  // not worth such a short segment
+                bytes = limit;
+                taken = target;  // more than target characters were left
+            }
             chunks.emplace_back(remaining.substr(0, bytes));
             remaining.remove_prefix(bytes);
+            remaining_chars -= taken;
         }
     }
     if (!current.empty()) chunks.push_back(std::move(current));

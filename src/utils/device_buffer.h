@@ -1,6 +1,7 @@
 // src/utils/device_buffer.h — RAII ownership of CUDA device memory
 #pragma once
 #include "utils/cuda_utils.h"
+#include "utils/device_memory.h"
 #include <cstddef>
 
 namespace fish {
@@ -39,9 +40,9 @@ public:
     T* reserve(size_t count) {
         if (count <= capacity_) return ptr_;
         reset();
-        void* p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, count * sizeof(T)));
-        ptr_ = static_cast<T*>(p);
+        T* p = nullptr;
+        CUDA_CHECK(device_malloc(&p, count * sizeof(T)));
+        ptr_ = p;
         capacity_ = count;
         return ptr_;
     }

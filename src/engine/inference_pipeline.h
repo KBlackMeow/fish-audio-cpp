@@ -222,11 +222,9 @@ private:
         int seed,
         float repetition_penalty = 1.1f,
         StreamCallback callback = {},
-        // Tail VQ codes (codebook-major) from the previous text chunk, used only
-        // to give the DAC decoder real left context for the first new frames of
-        // this chunk. Not re-emitted as audio.
-        const std::vector<int32_t>* dac_seed_codes = nullptr,
-        int dac_seed_frames = 0,
+        // DAC state continued from the earlier text segments of the request, or
+        // null to start afresh.
+        DacStreamState* dac_state = nullptr,
         // Send smaller first audio chunks (see engine/stream_schedule.h).
         bool fast_audio_start = false,
         // Leading prompt tokens whose KV entries are worth keeping.

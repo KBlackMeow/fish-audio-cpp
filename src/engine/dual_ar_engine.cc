@@ -1,6 +1,7 @@
 // src/engine/dual_ar_engine.cc — Qwen3 DualAR inference engine
 #include "engine/dual_ar_engine.h"
 #include "utils/cuda_utils.h"
+#include "utils/device_memory.h"
 #include "kernels/kernels.h"
 #include <spdlog/spdlog.h>
 #include <cmath>
@@ -323,14 +324,14 @@ void DualAREngine::ensure_workspace_tokens(int tokens) {
     free_if_set(reinterpret_cast<void*&>(attn_out_buf_));
     free_if_set(reinterpret_cast<void*&>(attn_ws_));
 
-    CUDA_CHECK(cudaMalloc(&ws1_, (size_t)tokens * max_inner * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&ws2_, (size_t)tokens * max_inner * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&ws3_, (size_t)tokens * dim * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&q_buf_, (size_t)tokens * cfg_.n_head * cfg_.head_dim * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&k_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&v_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&attn_out_buf_, (size_t)tokens * max_inner * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&attn_ws_,
+    CUDA_CHECK(device_malloc(&ws1_, (size_t)tokens * max_inner * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&ws2_, (size_t)tokens * max_inner * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&ws3_, (size_t)tokens * dim * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&q_buf_, (size_t)tokens * cfg_.n_head * cfg_.head_dim * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&k_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&v_buf_, (size_t)tokens * cfg_.n_local_heads * cfg_.head_dim * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&attn_out_buf_, (size_t)tokens * max_inner * sizeof(__half)));
+    CUDA_CHECK(device_malloc(&attn_ws_,
         kernels::prefill_attention_workspace_elems(cfg_.n_head, tokens, cfg_.head_dim)
             * sizeof(__half)));
     workspace_tokens_ = tokens;
@@ -402,12 +403,14 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
     __half* curr = ws3_;
 
     // --- Layer loop ---
+    // ws1_ holds the normalized input of the coming layer. Every later one is
+    // produced together with the preceding residual addition.
+    kernels::rms_norm(curr, layers_[0].attn_norm.as<__half>(), ws1_,
+                      n_tokens, dim, cfg_.norm_eps, stream_);
     for (int l = 0; l < cfg_.n_layer; l++) {
         auto& lw = layers_[l];
 
-        // RMSNorm → fused QKV
-        kernels::rms_norm(curr, lw.attn_norm.as<__half>(), ws1_,
-                          n_tokens, dim, cfg_.norm_eps, stream_);
+        // fused QKV
         calibrate_dump("attn", l, ws1_, n_tokens, dim, stream_);
 
         quantized_gemm(qkv_dim, n_tokens, dim, lw.wqkv, ws1_, ws2_);
@@ -459,32 +462,27 @@ void DualAREngine::prefill(const int32_t* tokens, int B, int T, int prompt_strid
         // Wo projection + residual
         quantized_gemm(dim, n_tokens, n_q * D, lw.wo, attn_out_buf_, ws1_);
 
-        kernels::residual_add(curr, ws1_, n_tokens * dim, stream_);
-
         // --- SwiGLU FFN ---
         int inter = cfg_.intermediate_size;
-        kernels::rms_norm(curr, lw.ffn_norm.as<__half>(), ws2_, n_tokens, dim, cfg_.norm_eps, stream_);
+        kernels::residual_add_rms_norm(curr, ws1_, lw.ffn_norm.as<__half>(), ws2_,
+                                       n_tokens, dim, cfg_.norm_eps, stream_);
         calibrate_dump("ffn", l, ws2_, n_tokens, dim, stream_);
 
-        // gate = silu(X @ w_gate^T)
+        // gate = X @ w_gate^T, up = X @ w_up^T
         quantized_gemm(inter, n_tokens, dim, lw.w_gate, ws2_, ws1_);
-        kernels::silu_forward(ws1_, n_tokens * inter, stream_);
-
-        // up = X @ w_up^T
         quantized_gemm(inter, n_tokens, dim, lw.w_up, ws2_, attn_out_buf_);
 
-        // gate *= up (element-wise)
-        kernels::mul_forward(ws1_, attn_out_buf_, n_tokens * inter, stream_);
+        // gate = silu(gate) * up
+        kernels::silu_mul_forward(ws1_, attn_out_buf_, n_tokens * inter, stream_);
 
         // down = (gate*up) @ w_down^T  → output
         quantized_gemm(dim, n_tokens, inter, lw.w_down, ws1_, ws2_);
-        kernels::residual_add(curr, ws2_, n_tokens * dim, stream_);
-
+        const TensorView& next_norm =
+            l + 1 < cfg_.n_layer ? layers_[l + 1].attn_norm : w_text_norm_;
+        kernels::residual_add_rms_norm(curr, ws2_, next_norm.as<__half>(), ws1_,
+                                       n_tokens, dim, cfg_.norm_eps, stream_);
     }
-
-    // --- Final RMSNorm ---
-    kernels::rms_norm(curr, w_text_norm_.as<__half>(), ws1_,
-                      n_tokens, dim, cfg_.norm_eps, stream_);
+    // ws1_ now holds the output of the final RMSNorm.
 
     // Extract last-token hidden states
     for (int b = 0; b < B; b++) {
@@ -521,12 +519,13 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
     __half* curr = ws3_;
 
     // --- Layer loop ---
+    // Normalizations are fused with the preceding residual addition (see prefill).
+    kernels::rms_norm(curr, layers_[0].attn_norm.as<__half>(), ws1_,
+                      B, dim, cfg_.norm_eps, stream_);
     for (int l = 0; l < cfg_.n_layer; l++) {
         auto& lw = layers_[l];
 
-        // RMSNorm → fused QKV projection
-        kernels::rms_norm(curr, lw.attn_norm.as<__half>(), ws1_,
-                          B, dim, cfg_.norm_eps, stream_);
+        // fused QKV projection
         calibrate_dump("attn", l, ws1_, B, dim, stream_);
         quantized_gemm(qkv_dim, B, dim, lw.wqkv, ws1_, ws2_);
 
@@ -561,27 +560,24 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
 
         // Wo projection + residual
         quantized_gemm(dim, B, n_q * D, lw.wo, attn_out_buf_, ws1_);
-        kernels::residual_add(curr, ws1_, B * dim, stream_);
-
         // --- SwiGLU FFN ---
         int inter = cfg_.intermediate_size;
-        kernels::rms_norm(curr, lw.ffn_norm.as<__half>(), ws2_,
-                          B, dim, cfg_.norm_eps, stream_);
+        kernels::residual_add_rms_norm(curr, ws1_, lw.ffn_norm.as<__half>(), ws2_,
+                                       B, dim, cfg_.norm_eps, stream_);
         calibrate_dump("ffn", l, ws2_, B, dim, stream_);
 
         quantized_gemm(inter, B, dim, lw.w_gate, ws2_, ws1_);
-        kernels::silu_forward(ws1_, B * inter, stream_);
-
         quantized_gemm(inter, B, dim, lw.w_up, ws2_, attn_out_buf_);
-        kernels::mul_forward(ws1_, attn_out_buf_, B * inter, stream_);
+        kernels::silu_mul_forward(ws1_, attn_out_buf_, B * inter, stream_);
 
         quantized_gemm(dim, B, inter, lw.w_down, ws1_, ws2_);
-        kernels::residual_add(curr, ws2_, B * dim, stream_);
+        const TensorView& next_norm =
+            l + 1 < cfg_.n_layer ? layers_[l + 1].attn_norm : w_text_norm_;
+        kernels::residual_add_rms_norm(curr, ws2_, next_norm.as<__half>(), ws1_,
+                                       B, dim, cfg_.norm_eps, stream_);
     }
 
-    // Final RMSNorm → output_embed (for logits via LM head)
-    kernels::rms_norm(curr, w_text_norm_.as<__half>(), ws1_,
-                      B, dim, cfg_.norm_eps, stream_);
+    // ws1_ holds the final RMSNorm → output_embed (for logits via LM head)
     CUDA_CHECK(cudaMemcpyAsync(output_embed, ws1_, B * dim * sizeof(__half),
                                cudaMemcpyDeviceToDevice, stream_));
     // fast_hidden = post-norm (norm_fastlayer_input=True hardcoded in loader)
@@ -592,10 +588,6 @@ void DualAREngine::decode_step(const __half* input_embed, int B, int token_pos,
 // ============================================================================
 // get_logits — project hidden state to vocabulary logits via shared embedding
 // ============================================================================
-void DualAREngine::get_logits(const __half* h, __half* logits, int B) {
-    quantized_gemm(cfg_.vocab_size, B, cfg_.dim, w_embedding_, h, logits);
-}
-
 void DualAREngine::get_compact_semantic_logits(const __half* h, __half* logits, int B) {
     if (B != 1)
         throw std::runtime_error("Compact semantic logits currently require batch_size=1");
@@ -610,11 +602,6 @@ void DualAREngine::get_compact_semantic_logits(const __half* h, __half* logits, 
 // ============================================================================
 // embed_tokens — GPU embedding lookup (text model)
 // ============================================================================
-void DualAREngine::embed_tokens(const int32_t* tokens, __half* embeddings, int n_tokens) {
-    kernels::embedding_lookup(tokens, w_embedding_.as<__half>(), embeddings,
-                              n_tokens, cfg_.dim, cfg_.vocab_size, stream_);
-}
-
 // ============================================================================
 // fast_embed_tokens — GPU embedding lookup (fast decoder)
 // ============================================================================
@@ -632,39 +619,6 @@ void DualAREngine::fast_embed_tokens(const int32_t* tokens, __half* embeddings, 
 //       out += w_codebook_embeddings_[codebook_tokens[j] + j * codebook_size]
 // If codebook_tokens == nullptr, codebook terms are skipped (all-zero context).
 // ============================================================================
-void DualAREngine::embed_for_decode(int32_t semantic_token, const int32_t* codebook_tokens,
-                                     __half* out, cudaStream_t stream)
-{
-    int dim = cfg_.dim;
-    int cb_size = cfg_.codebook_size;
-
-    // Text embedding (GPU lookup)
-    CUDA_CHECK(cudaMemcpyAsync(d_scratch_int_, &semantic_token, sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
-    kernels::embedding_lookup(d_scratch_int_, w_embedding_.as<__half>(), out,
-                               1, dim, cfg_.vocab_size, stream);
-
-    if (!codebook_tokens) return;
-
-    // Add codebook embeddings (host-side loop; fine since N=9)
-    std::vector<int32_t> h_cb(cfg_.num_codebooks);
-    std::memcpy(h_cb.data(), codebook_tokens, cfg_.num_codebooks * sizeof(int32_t));
-
-    for (int j = 0; j < cfg_.num_codebooks; j++) {
-        int32_t idx = h_cb[j] + j * cb_size;
-        CUDA_CHECK(cudaMemcpyAsync(d_scratch_int_, &idx, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        kernels::embedding_lookup(d_scratch_int_, w_codebook_embeddings_.as<__half>(), attn_out_buf_,
-                                  1, dim, cfg_.num_codebooks * cb_size, stream);
-        kernels::residual_add(out, attn_out_buf_, dim, stream);
-    }
-
-    // scale_codebook_embeddings=True: divide combined embedding by sqrt(num_codebooks+1)
-    // Applied when token is a semantic audio token (always true during audio generation).
-    float scale = 1.0f / std::sqrt(float(cfg_.num_codebooks + 1));
-    kernels::scale_inplace(out, dim, scale, stream);
-}
-
 void DualAREngine::embed_for_decode_device(const int32_t* semantic_token,
                                            const int32_t* codebook_tokens,
                                            __half* out, cudaStream_t stream)
@@ -734,12 +688,13 @@ void DualAREngine::fast_codebook_decode_device(const __half* fast_hidden,
     __half* curr = ws3_;
 
     // --- Fast layer loop ---
+    // Normalizations are fused with the preceding residual addition (see prefill).
+    kernels::rms_norm(curr, fast_layers_[0].attn_norm.as<__half>(), ws1_,
+                      B, dim, cfg_.norm_eps, stream_);
     for (int l = 0; l < cfg_.n_fast_layer; l++) {
         auto& fl = fast_layers_[l];
 
-        // RMSNorm → fused QKV
-        kernels::rms_norm(curr, fl.attn_norm.as<__half>(), ws1_,
-                          B, dim, cfg_.norm_eps, stream_);
+        // fused QKV
         calibrate_dump("fast_attn", l, ws1_, B, dim, stream_);
         quantized_gemm(fqkv_dim, B, dim, fl.wqkv, ws1_, ws2_);
 
@@ -755,29 +710,28 @@ void DualAREngine::fast_codebook_decode_device(const __half* fast_hidden,
 
         // Wo projection + residual
         quantized_gemm(dim, B, fq * fD, fl.wo, attn_out_buf_, ws1_);
-        kernels::residual_add(curr, ws1_, B * dim, stream_);
-
         // --- SwiGLU FFN ---
-        kernels::rms_norm(curr, fl.ffn_norm.as<__half>(), ws2_,
-                          B, dim, cfg_.norm_eps, stream_);
+        kernels::residual_add_rms_norm(curr, ws1_, fl.ffn_norm.as<__half>(), ws2_,
+                                       B, dim, cfg_.norm_eps, stream_);
         calibrate_dump("fast_ffn", l, ws2_, B, dim, stream_);
 
         int fi = cfg_.fast_intermediate_size;
         quantized_gemm(fi, B, dim, fl.w_gate, ws2_, ws1_);
-        kernels::silu_forward(ws1_, B * fi, stream_);
-
         quantized_gemm(fi, B, dim, fl.w_up, ws2_, attn_out_buf_);
-        kernels::mul_forward(ws1_, attn_out_buf_, B * fi, stream_);
+        kernels::silu_mul_forward(ws1_, attn_out_buf_, B * fi, stream_);
 
         quantized_gemm(dim, B, fi, fl.w_down, ws1_, ws2_);
-        kernels::residual_add(curr, ws2_, B * dim, stream_);
+        const bool last = l + 1 == cfg_.n_fast_layer;
+        if (!last || compute_logits) {
+            const TensorView& next_norm = last ? w_fast_norm_ : fast_layers_[l + 1].attn_norm;
+            kernels::residual_add_rms_norm(curr, ws2_, next_norm.as<__half>(), ws1_,
+                                           B, dim, cfg_.norm_eps, stream_);
+        } else {
+            kernels::residual_add(curr, ws2_, B * dim, stream_);
+        }
     }
 
-    if (compute_logits) {
-        kernels::rms_norm(curr, w_fast_norm_.as<__half>(), ws1_,
-                          B, dim, cfg_.norm_eps, stream_);
-        quantized_gemm(cb, B, dim, w_fast_output_, ws1_, logits);
-    }
+    if (compute_logits) quantized_gemm(cb, B, dim, w_fast_output_, ws1_, logits);
 
     // Copy pre-norm hidden → codebook_hidden for next step's input
     if (codebook_hidden) {

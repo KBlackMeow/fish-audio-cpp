@@ -1,6 +1,7 @@
 // src/kernels/ffn_activations.cu
 // CUDA kernels for FFN activation functions
 #include "kernels/kernels.h"
+#include "kernels/residual_sum.cuh"
 #include "utils/cuda_utils.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -38,10 +39,19 @@ __global__ void mul_kernel(__half* a, const __half* b, int n) {
     a[i] = __float2half(__half2float(a[i]) * __half2float(b[i]));
 }
 
+__global__ void silu_mul_kernel(__half* a, const __half* b, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = __half2float(a[i]);
+    // Rounded in between, like the separate silu and mul kernels.
+    const __half activated = __float2half(v / (1.0f + expf(-v)));
+    a[i] = __float2half(__half2float(activated) * __half2float(b[i]));
+}
+
 __global__ void residual_add_kernel(__half* a, const __half* b, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    a[i] = __float2half(__half2float(a[i]) + __half2float(b[i]));
+    a[i] = residual_sum(a[i], b[i]);
 }
 
 __global__ void gelu_kernel(__half* x, int n) {
@@ -152,6 +162,12 @@ void mul_forward(__half* a, const __half* b, int n, cudaStream_t stream) {
     constexpr int threads = 256;
     int blocks = (n + threads - 1) / threads;
     mul_kernel<<<blocks, threads, 0, stream>>>(a, b, n);
+}
+
+void silu_mul_forward(__half* a, const __half* b, int n, cudaStream_t stream) {
+    constexpr int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    silu_mul_kernel<<<blocks, threads, 0, stream>>>(a, b, n);
 }
 
 void residual_add(__half* a, const __half* b, int n, cudaStream_t stream) {

@@ -59,19 +59,14 @@ public:
                      __half* output_embed, __half* fast_hidden,
                      int max_blocks_per_seq);
 
-    void get_logits(const __half* hidden_state, __half* logits, int batch_size);
     // [semantic logits, EOS logit] — only those rows of the output projection.
     void get_compact_semantic_logits(const __half* hidden_state,
                                      __half* logits, int batch_size);
-    // Embedding lookup for a token (uses GPU-side embedding table)
-    void embed_tokens(const int32_t* tokens, __half* embeddings, int n_tokens);
     // Fast embedding lookup (audio_decoder.embeddings for codebook hidden state)
     void fast_embed_tokens(const int32_t* tokens, __half* embeddings, int n_tokens);
 
     // Combined embedding: text_embed[sem] + sum(codebook_embed[cb_j + j*codebook_size])
-    // codebook_tokens is null (zero out codebook terms) or points to n_codebooks int32_t values
-    void embed_for_decode(int32_t semantic_token, const int32_t* codebook_tokens,
-                          __half* out, cudaStream_t stream);
+    // codebook_tokens: n_codebooks int32_t values on the device
     void embed_for_decode_device(const int32_t* semantic_token,
                                  const int32_t* codebook_tokens,
                                  __half* out, cudaStream_t stream);
@@ -94,14 +89,6 @@ private:
         int group_size = 0;
     };
 
-    void text_attention_prefill(const __half* input, __half* output,
-                                __half* k_out, __half* v_out,
-                                const TextLayerWeights& lw, int B, int T, int layer_idx);
-    void fast_attention_prefill(const __half* input, __half* output,
-                                const FastLayerWeights& lw, int B, int T, int layer_idx);
-    void ffn_forward(const __half* input, __half* output,
-                     const TensorView& w_gate, const TensorView& w_up,
-                     const TensorView& w_down, int n_tokens, int dim, int inter);
     void ensure_workspace_tokens(int tokens);
 
     // GPU weight tracking (each weight individually copied)

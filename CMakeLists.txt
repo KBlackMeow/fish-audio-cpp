@@ -132,10 +132,10 @@ add_library(fish_core STATIC
   src/model/dual_ar_config.cc
   src/model/dac_config.cc
   src/tokenizer/tokenizer.cc
+  src/tokenizer/unicode.cc
   src/engine/block_manager.cc
   src/engine/dual_ar_engine.cc
   src/engine/dac_engine.cc
-  src/engine/scheduler.cc
   src/engine/inference_pipeline.cc
   src/engine/text_split.cc
   src/server/http_server.cc
@@ -209,7 +209,8 @@ add_executable(test_fish
   tests/test_prefix_prefill.cc
   tests/test_dac_engine.cc
   tests/test_dac_stream.cc
-  tests/test_scheduler.cc
+  tests/test_pipeline_chunks.cc
+  tests/test_tokenizer.cc
   tests/test_integration.cc
   tests/test_model_loader.cc
   tests/test_http_server_compat.cc

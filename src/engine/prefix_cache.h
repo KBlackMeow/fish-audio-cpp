@@ -24,6 +24,10 @@ public:
 
     bool enabled() const { return entries_.budget() > 0; }
 
+    // Frees every cached prefix; false if there was none. Safe while copies
+    // from an entry are still queued, as cudaFree waits for them.
+    bool clear() { return entries_.clear(); }
+
     // Copies a cached prefix into the request's physical blocks
     // block_ids[0 .. n_blocks). False when the prefix is not cached.
     bool restore(const std::string& key, __half* k_cache, __half* v_cache,
