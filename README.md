@@ -184,10 +184,11 @@ cmake --build build --target fish-server -j$(nproc)
 # 可选：单元测试
 cmake --build build --target test_fish -j$(nproc)
 ./build/test_fish
-# 只跑不需要 GPU 的测试（输入校验、WAV 解析、采样、队列、模型文件检查）
-./build/test_fish --gtest_filter='Wav*:Resample*:Validation*:Sampler*:TextSplit*:InferenceGate*:StreamRelay*:ModelFile*:HttpServerCompat*:ModelLoader*'
+# 只跑不需要 GPU 的测试（输入校验、WAV 解析、分段、队列、模型文件检查）
+./build/test_fish --gtest_filter='Wav*:Resample*:Validation*:TextSplit*:InferenceGate*:StreamRelay*:ConnectionAware*:ModelFile*:HttpServerCompat*:ModelLoader*:LruCache*:DeviceMemory*:StreamSchedule*'
+# 需要模型文件的测试在 models/ 缺失时自动跳过，请在仓库根目录运行
 
-# 全模型测试矩阵（3 种精度 × 4 种场景）
+# 全模型测试矩阵（3 种精度 × 4 种场景），用 scripts/check_wav.py 校验输出音频（需要 Python 3）
 bash scripts/test_all.sh
 ```
 
@@ -346,7 +347,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86"
 ```
   -m, --model-dir    模型目录（默认: checkpoints/s2-pro）
   -t, --text         要合成的文本
-      --max-tokens   最大生成 code frames（默认: 512）
+      --max-tokens   最大生成 code frames，按每个分段计算（默认: 512）
+      --chunk-length 无参考音频时把 --text 按最多这么多字符分段（默认: 200，0: 不分段）
       --temperature  采样温度（默认: 0.7）
       --top-p        Top-p 采样（默认: 0.9）
       --top-k        Top-k 采样（默认: 50）
@@ -366,6 +368,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86"
       --api-key      要求 Authorization: Bearer <key>（也可用环境变量 FISH_API_KEY）
       --cors-origin  允许该来源的浏览器跨域请求（默认: 不允许）
       --max-pending  同时受理的请求数上限，超出返回 503（默认: 8）
+      --max-text-chars 服务端接受的文本长度上限，按字符计（默认: 5000）
       --dtype        精度：fp16, int8。默认自动检测
   -h, --help         打印帮助
 ```
@@ -391,7 +394,8 @@ FISH_API_KEY=<随机密钥> ./build/fish-server \
 
 服务启动后，GPU 模型常驻内存。推理串行执行，最多受理 `--max-pending` 个请求
 （含排队和正在发送响应的请求），超出或排队超过 120 秒返回 `503`。请求体上限 64 MB。
-流式接口的推理与网络发送分离，慢客户端不会占住 GPU。
+流式接口的推理与网络发送分离，慢客户端不会占住 GPU。客户端断开后推理会停止，
+非流式请求也一样（只关闭发送方向的客户端也视为已断开）。
 
 如果 CUDA context 损坏且无法恢复，服务会停止并以非零状态退出，请用进程管理器拉起。
 
@@ -401,7 +405,8 @@ FISH_API_KEY=<随机密钥> ./build/fish-server \
 
 | 参数 | 范围 |
 |------|------|
-| `max_new_tokens` | 0–4096（0 表示 4096） |
+| `text`、参考文本 | 各不超过 5000 字符（`--max-text-chars`） |
+| `max_new_tokens` | 0–4096（0 表示 4096），按每个分段计算 |
 | `temperature`、`top_p` | 0.1–1.0 |
 | `top_k` | 0–1000 |
 | `repetition_penalty` | 0.9–2.0 |
@@ -508,16 +513,19 @@ curl -X POST http://localhost:8080/v1/tts/with-ref/stream \
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `chunk_length` | `0` | `>0` 时按句子分割文本，逐句推理。推荐 ~120（`/v1/tts/stream` 默认且最小为分段 120） |
-| `history_frames` | `96` | 跨 chunk 携带的历史 VQ frames 数量 |
+| `history_frames` | `96` | 跨 chunk 携带的历史 VQ frames 数量；`0` 表示各段独立生成 |
 | `ref_audio_format` | `auto` | `wav`、`pcm_f32`、`auto` |
 | `ref_sample_rate` | 模型采样率 | `pcm_f32` 参考音频的原始采样率，服务端会重采样 |
 
-流式首个音频块为 8 帧（约 0.37 秒音频），之后按 10、16、24 帧增大。解码器在分块之间保留
-卷积和注意力状态，每块只解码新帧，结果与同一段 codes 整段解码一致（FP16 舍入误差内）。
+超过分段长度的单个句子优先在空格或全角标点处切开。
+
+流式首个音频块为 8 帧（约 0.37 秒音频），之后按 10、16、24 帧增大。解码器在分块和文本分段
+之间保留卷积和注意力状态，每块只解码新帧，结果与同一段 codes 整段解码一致（FP16 舍入误差内）。
+非流式请求同样按最多 128 帧一块解码，解码缓冲不随音频长度增长。
 
 带参考音频的请求会缓存参考部分的 KV（默认最多占用 512 MB 显存），同一参考音频的后续
 请求和分段只需处理新文本。可用环境变量 `FISH_PREFIX_CACHE_MB` 调整，`0` 为关闭。
-参考音频的编码结果也按最近使用缓存（最多 32 段）。
+参考音频的编码结果也按最近使用缓存（最多 32 段）。显存分配失败时会清空 KV 缓存后重试一次。
 
 ### 服务器信息
 
@@ -599,22 +607,24 @@ fish-audio-cpp/
 │   │   ├── dual_ar_engine.cc/.h   # Qwen3 DualAR 推理（文本→VQ codes）
 │   │   ├── dac_engine.cc/.h       # DAC codec 推理（VQ codes→音频）
 │   │   ├── block_manager.cc/.h    # Paged KV Cache 管理
-│   │   ├── inference_pipeline.cc/.h # 推理管线编排
-│   │   └── scheduler.cc/.h       # 批处理调度器
+│   │   └── inference_pipeline.cc/.h # 推理管线编排
 │   ├── kernels/                   # CUDA kernels
 │   ├── model/                     # 模型加载/配置/张量定义
 │   ├── server/                    # HTTP 服务器 + 路由
-│   ├── tokenizer/                 # BPE Tokenizer（via sentencepiece）
-│   └── utils/                     # CUDA 工具宏、显存 RAII
+│   ├── tokenizer/                 # ByteLevel BPE（与 HuggingFace 一致）和 Unicode 数据表
+│   └── utils/                     # CUDA 工具宏、显存 RAII 与回收
 ├── tools/
 │   ├── step1_convert_fp16.py      # PyTorch→FP16 .bin 转换
 │   ├── step2_export_w8a8.py       # FP16→INT8（AWQ+GPTQ）导出
 │   ├── collect_calibration_w8a8.py # INT8 校准数据采集
 │   ├── merge_calibration_dumps.py # 校准数据合并
-│   └── quant_utils.py             # 量化工具函数
+│   ├── quant_utils.py             # 量化工具函数
+│   ├── gen_unicode_tables.py      # 生成分词器的 Unicode 数据表（需要 tokenizers）
+│   └── tokenizer_reference.py     # 生成分词对拍用的参考数据（需要 tokenizers）
 ├── scripts/
 │   ├── test_all.sh                # 全模型测试矩阵（Linux）
 │   ├── test_all.ps1               # 全模型测试矩阵（Windows PowerShell）
+│   ├── check_wav.py               # 校验生成的 WAV
 │   ├── build_windows.ps1          # Windows 一键构建脚本
 │   ├── build.sh                   # Linux 构建脚本
 │   └── test_api.py                # Python SSE 流式客户端
