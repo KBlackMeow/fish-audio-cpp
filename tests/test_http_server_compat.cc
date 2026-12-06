@@ -13,6 +13,21 @@ std::vector<std::uint8_t> wav_bytes_for_test() {
     return std::vector<std::uint8_t>(wav.begin(), wav.end());
 }
 
+TEST(HttpServerCompatTest, Utf8PrefixCountsCharactersNotBytes) {
+    // Three 3-byte UTF-8 characters, built from byte values so the source stays ASCII.
+    std::string text;
+    for (int c : {0xE4, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD, 0xE5, 0x91, 0x80})
+        text.push_back(static_cast<char>(c));
+    EXPECT_EQ(routes::utf8_prefix(text, 3), text);
+    EXPECT_EQ(routes::utf8_prefix(text, 10), text);
+    EXPECT_EQ(routes::utf8_prefix(text, 2), text.substr(0, 6));
+    EXPECT_EQ(routes::utf8_prefix(text, 1), text.substr(0, 3));
+    EXPECT_EQ(routes::utf8_prefix(text, 0), "");
+    EXPECT_EQ(routes::utf8_prefix("abcdef", 3), "abc");
+    EXPECT_EQ(routes::utf8_prefix("a" + text, 2), "a" + text.substr(0, 3));
+    EXPECT_EQ(routes::utf8_prefix("", 3), "");
+}
+
 TEST(HttpServerCompatTest, ParsesDefaultJsonRequest) {
     nlohmann::json body = {{"text", "hello"}};
     detail::CompatibleTTSRequest parsed = detail::parse_compatible_tts(body, false, 44100);

@@ -619,7 +619,7 @@ bool HttpServer::start() {
                 return;
             }
 
-            spdlog::info("TTS: '{}' (max_tokens={})", parsed.text.substr(0, 60), parsed.max_new_tokens);
+            spdlog::info("TTS: '{}' (max_tokens={})", routes::utf8_prefix(parsed.text, 60), parsed.max_new_tokens);
 
             TTSOutput result;
             try {
@@ -678,7 +678,7 @@ bool HttpServer::start() {
             if (p.chunk_length == 0) p.chunk_length = 120;
             const int seed = body.value("seed", 42);
 
-            spdlog::info("TTS stream: '{}' (max_tokens={})", text.substr(0, 60), p.max_new_tokens);
+            spdlog::info("TTS stream: '{}' (max_tokens={})", routes::utf8_prefix(text, 60), p.max_new_tokens);
 
             auto ticket = admit(res);
             if (!ticket) return;
@@ -706,7 +706,7 @@ bool HttpServer::start() {
             const std::string text = body.value("text", std::string());
 
             spdlog::info("TTS with-ref: '{}' ref_text='{}' ref_format={} ref_samples={}",
-                         text.substr(0, 40), ref.text.substr(0, 40),
+                         routes::utf8_prefix(text, 40), routes::utf8_prefix(ref.text, 40),
                          ref.audio.format, ref.audio.samples.size());
 
             auto ticket = admit(res);
@@ -750,7 +750,7 @@ bool HttpServer::start() {
             const std::string text = body.value("text", std::string());
 
             spdlog::info("TTS with-ref stream: '{}' ref_text='{}' ref_format={} ref_samples={}",
-                         text.substr(0, 40), ref->text.substr(0, 40),
+                         routes::utf8_prefix(text, 40), routes::utf8_prefix(ref->text, 40),
                          ref->audio.format, ref->audio.samples.size());
 
             auto ticket = admit(res);

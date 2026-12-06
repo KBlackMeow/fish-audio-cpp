@@ -172,6 +172,17 @@ std::vector<float> time_stretch(const std::vector<float>& samples,
     return time_stretch_impl(samples, sample_rate, speed);
 }
 
+std::string utf8_prefix(const std::string& text, size_t max_chars) {
+    size_t chars = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        // Continuation bytes (10xxxxxx) belong to the character before them.
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) == 0x80) continue;
+        if (chars == max_chars) return text.substr(0, i);
+        ++chars;
+    }
+    return text;
+}
+
 // Build a JSON error response body
 std::string error_json(const std::string& msg) {
     nlohmann::json j;
