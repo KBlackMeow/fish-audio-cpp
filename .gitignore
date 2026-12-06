@@ -5,3 +5,4 @@ checkpoints/
 __pycache__/
 output/*.wav
 models/
+output/
